@@ -1,0 +1,77 @@
+﻿DRAGON CHAT - HOW IT WORKS (Web-only, cross-device)
+
+1. WHAT THIS IS
+Dragon Chat is a webpage. You do NOT need Node.js and you do NOT need to install any software.
+It works in the browser on two different devices (phone, laptop, tablet) using the internet.
+Messages go directly between the two browsers (peer-to-peer / WebRTC). No chat server stores your messages.
+
+2. FILES YOU NEED
+- public/index.html  (the page)
+- public/style.css   (the design)
+- public/app.js      (the chat logic)
+Keep all three files together in the same folder.
+
+3. FIRST: PUT THE FILES ONLINE (so your friend can open them)
+A plain file on your computer (C:\...) cannot be opened by your friend's phone directly.
+You need a public web address. Easiest free options (no coding / no Node.js):
+  a) GitHub Pages: upload the "public" folder to a GitHub repository, then enable
+     Settings -> Pages -> Deploy from a branch -> main / root.
+     You get a link like: https://YOURNAME.github.io/REPO/
+  b) Netlify Drop: go to https://app.netlify.com/drop and drag the "public" folder there.
+     You get a link like: https://random-name.netlify.app/
+  c) Vercel / Cloudflare Pages also work the same way (upload the "public" folder).
+Both you and your friend must open the SAME https link in your browsers.
+(An HTTPS link is recommended; some browsers block direct connections on plain http or file://.)
+
+4. HOW TO CHAT (step by step)
+Device 1 (you):
+  1. Open the web link.
+  2. Enter your display name, for example: Alex
+  3. Enter the SAME Room code on both devices, for example: dragon-room
+  4. Password: 232722
+  5. Click Continue.
+  6. Click "Copy invite text" and send it to your friend (WhatsApp, SMS, etc.).
+     It contains: Room code, your name, and the password.
+
+Device 2 (your friend):
+  1. Open the SAME web link.
+  2. Enter a DIFFERENT display name, for example: Sam
+  3. Enter the SAME Room code: dragon-room
+  4. Password: 232722
+  5. Click Continue.
+  6. In "Friend's display name" type Alex and press + (or click Alex in the list).
+  7. Chat!
+
+5. HOW IT CONNECTS (simple explanation)
+- Each browser gets a unique address on the public PeerJS signaling server based on
+  the room code + your display name (example: dragonchat-v1-dragon-room-xxxx-alex-yyyy).
+- The signaling server only introduces the two browsers to each other. It never sees your messages.
+- After the introduction, the browsers create a direct WebRTC data channel using STUN (Google STUN).
+- Your text messages travel directly from one device to the other.
+- Messages are also saved in each browser's localStorage, so you can see old chats after refreshing.
+  Clearing browser data deletes the local chat history.
+
+6. RULES / IMPORTANT NOTES
+- Both people must be online at the same time to send live messages. If one is offline,
+  messages typed while offline are only saved locally; they are not delivered later.
+- Both people must use the same Room code and the same password (232722).
+- Display names must be unique inside a room (2-24 letters/numbers/spaces/.-_).
+  If someone else is already using your name in that room, choose a different name.
+- The password is shared, so it is not real identity protection. Anyone with the room code
+  and password can join the room. Choose a private room code if you want more privacy.
+- Some restrictive mobile networks / corporate Wi-Fi / symmetric NAT block direct WebRTC
+  connections. If it stays "Offline / waiting for connection", try a different network
+  (for example mobile data instead of Wi-Fi) or a different browser.
+- Internet access is needed to load PeerJS from unpkg.com and to connect to the signaling server.
+
+7. TROUBLESHOOTING
+- "Name already in use" -> someone/another tab is using that name in the room; use another name.
+- Stuck on "Connecting to network..." -> no internet or the public signaling server is busy;
+  wait and retry, or check browser console (F12).
+- Stuck on "Offline / waiting for connection" -> make sure room code and friend's name match
+  exactly, and both are online; try clicking the friend's name again with the + button.
+- On mobile, the sidebar is narrow: use the "+ Friend" input at the bottom to add your friend.
+
+8. OLD NODE.JS FILES
+The folder also contains server.js, package.json, .env.example (the old Node.js version).
+Those are NOT used by this web-only app. You can ignore them.
