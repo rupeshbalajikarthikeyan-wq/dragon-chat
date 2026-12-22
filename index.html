@@ -31,7 +31,7 @@
         <p id="loginError" class="error" role="alert"></p>
       </form>
       <div class="login-foot"><span>&#9679;</span> No phone number or OTP required</div>
-      <p class="web-note">Direct browser-to-browser chat across different devices using the same room code. Requires an internet connection for the first connection.</p>
+      <p class="web-note">Chat across different devices using the same room code and password. Needs an internet connection; messages stay private to your room.</p>
     </div>
     <p class="under-login">DRAGON CHAT &bull; PRIVATE ONE-TO-ONE MESSAGING</p>
   </div>
@@ -77,7 +77,7 @@
       <div class="sidebar-bottom">
         <span class="lock">&#128274;</span>
         <div>
-          <b>Direct device-to-device</b>
+          <b>Encrypted room chat</b>
           <small>Same room code + password required.</small>
         </div>
       </div>
@@ -88,7 +88,7 @@
         <div class="welcome-orb"><span>&#128172;</span></div>
         <h2>Your conversations start here</h2>
         <p>Add your friend's name or pick someone from the list to start chatting.</p>
-        <div class="welcome-note">DIRECT CONNECTION <i>&bull;</i> NO ACCOUNT NEEDED</div>
+        <div class="welcome-note">ENCRYPTED CHAT <i>&bull;</i> NO ACCOUNT NEEDED</div>
       </div>
 
       <section id="thread" class="thread hidden">
@@ -113,7 +113,7 @@
     </main>
   </div>
 
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

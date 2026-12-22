@@ -1,63 +1,72 @@
 ﻿(function () {
   const $ = (id) => document.getElementById(id);
-  const SESSION_KEY = "dc_session_name";
+  const SESSION_KEY = "dc_session_v2";
   const ROOM_KEY = "dc_room";
   const SHARED_PASSWORD = "232722";
-  const PEER_PREFIX = "dragonchat-v1";
+  const BROKER = "wss://broker.hivemq.com:8884/mqtt";
+  const CLIENT_PREFIX = "dragonchat-v2-";
 
   let me = "";
   let room = "";
   let selected = "";
-  let peer = null;
-  let connections = new Map(); // nameLower -> conn
-  let people = []; // discovered/added names
-  let messageStore = loadMessages();
+  let client = null;
+  let cryptoKey = null;
+  let clientId = "";
+  let peers = new Map();      // nameLower -> { name, at }
+  let contacts = new Set();   // manually added or messaged names
+  let messageStore = [];
+  let connected = false;
 
-  function loadMessages() {
-    try { return JSON.parse(localStorage.getItem("dc_messages") || "[]"); } catch { return []; }
+  function makeId() {
+    return "m_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
   }
-  function saveMessages() {
-    try { localStorage.setItem("dc_messages", JSON.stringify(messageStore)); } catch {}
-  }
-  function loadPeople() {
-    try { return JSON.parse(localStorage.getItem("dc_people") || "[]"); } catch { return []; }
-  }
-  function savePeople() {
-    try { localStorage.setItem("dc_people", JSON.stringify(people)); } catch {}
-  }
-  function getSession() { try { return JSON.parse(sessionStorage.getItem(SESSION_KEY) || "null"); } catch { return null; } }
-  function setSession(v) { try { v ? sessionStorage.setItem(SESSION_KEY, JSON.stringify(v)) : sessionStorage.removeItem(SESSION_KEY); } catch {} }
+  function lower(s) { return String(s || "").toLowerCase(); }
+  function normalizeName(s) { return String(s || "").trim(); }
+  function isValidName(s) { return /^[\p{L}\p{N} _.-]{2,24}$/u.test(s); }
+  function isValidRoom(s) { return /^[\p{L}\p{N} _.-]{2,32}$/u.test(s); }
+  function initial(s) { return (s || "?").trim().slice(0, 1).toUpperCase(); }
+  function nowIso() { return new Date().toISOString(); }
 
-  function initial(name) { return (name || "?").trim().slice(0, 1).toUpperCase(); }
-  function normalizeName(name) { return String(name || "").trim(); }
-  function isValidName(name) { return /^[\p{L}\p{N} _.-]{2,24}$/u.test(name); }
   function hash32(s) {
     let h = 2166136261;
     for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
     return (h >>> 0).toString(36);
   }
-  function slug(s) {
+  function roomSlug(s) {
     const raw = String(s || "");
     const clean = raw.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
       .replace(/[^a-z0-9]+/g, "-").replace(/-+/g, "-").slice(0, 28).replace(/^-|-$/g, "");
-    return (clean || "x") + "-" + hash32(raw).slice(0, 4);
+    return (clean || "x") + "-" + hash32(raw).slice(0, 6);
   }
-  function myPeerId() { return PEER_PREFIX + "-" + slug(room) + "-" + slug(me); }
-  function peerIdFor(name) { return PEER_PREFIX + "-" + slug(room) + "-" + slug(name); }
-  function nowIso() { return new Date().toISOString(); }
-  function msgId() { return "m_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 9); }
-  function lower(s) { return String(s || "").toLowerCase(); }
+  function topic() { return "dragonchat/v2/" + roomSlug(room) + "/messages"; }
+
+  function storageKey() { return "dc_v2_msgs_" + roomSlug(room); }
+  function contactsKey() { return "dc_v2_contacts_" + roomSlug(room); }
+
+  function loadMessages() {
+    try { return JSON.parse(localStorage.getItem(storageKey()) || "[]"); } catch { return []; }
+  }
+  function saveMessages() {
+    try { localStorage.setItem(storageKey(), JSON.stringify(messageStore)); } catch {}
+  }
+  function loadContacts() {
+    try { return new Set(JSON.parse(localStorage.getItem(contactsKey()) || "[]")); } catch { return new Set(); }
+  }
+  function saveContacts() {
+    try { localStorage.setItem(contactsKey(), JSON.stringify([...contacts])); } catch {}
+  }
+  function getSession() { try { return JSON.parse(sessionStorage.getItem(SESSION_KEY) || "null"); } catch { return null; } }
+  function setSession(v) { try { v ? sessionStorage.setItem(SESSION_KEY, JSON.stringify(v)) : sessionStorage.removeItem(SESSION_KEY); } catch {} }
 
   function setStatus(text, kind) {
     const el = $("statusText");
     el.textContent = text;
     el.className = "status-text " + (kind || "");
+    const dot = $("statusDot");
+    if (dot) dot.className = "status-dot " + (kind || "");
   }
-
-  function loginView() {
-    $("login").classList.remove("hidden");
-    $("app").classList.add("hidden");
-  }
+  function showLoginError(msg) { $("loginError").textContent = msg || ""; }
+  function loginView() { $("login").classList.remove("hidden"); $("app").classList.add("hidden"); }
   function appView() {
     $("login").classList.add("hidden");
     $("app").classList.remove("hidden");
@@ -66,30 +75,85 @@
     $("myCode").textContent = me;
     $("shareHint").textContent = "Share room code '" + room + "' and your name '" + me + "' with your friend.";
   }
-  function showLoginError(msg) { $("loginError").textContent = msg || ""; }
 
-  function addPerson(name) {
+  // AES-GCM encryption with key derived from room + shared password
+  function toBase64(bytes) {
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s);
+  }
+  function fromBase64(b64) {
+    const s = atob(b64);
+    const out = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+    return out;
+  }
+  async function deriveKey() {
+    const material = await crypto.subtle.importKey(
+      "raw", new TextEncoder().encode(room + "|" + SHARED_PASSWORD), "PBKDF2", false, ["deriveKey"]
+    );
+    return crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt: new TextEncoder().encode("dragon-chat-v2"), iterations: 100000, hash: "SHA-256" },
+      material, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]
+    );
+  }
+  async function encryptText(text) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const enc = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, cryptoKey, new TextEncoder().encode(text));
+    return { iv: toBase64(iv), data: toBase64(new Uint8Array(enc)) };
+  }
+  async function decryptText(payload) {
+    if (!payload || !payload.iv || !payload.data) return null;
+    try {
+      const dec = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: fromBase64(payload.iv) }, cryptoKey, fromBase64(payload.data)
+      );
+      return new TextDecoder().decode(dec);
+    } catch { return null; }
+  }
+
+  function addPeer(name) {
     const clean = normalizeName(name);
-    if (!clean || lower(clean) === lower(me)) return;
-    if (!people.find((p) => lower(p) === lower(clean))) {
-      people.push(clean);
-      people.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
-      savePeople();
-    }
+    if (!clean || lower(clean) === lower(me) || !isValidName(clean)) return;
+    peers.set(lower(clean), { name: clean, at: Date.now() });
+    contacts.add(clean);
+    saveContacts();
     drawPeople();
+  }
+  function prunePeers() {
+    let changed = false;
+    const now = Date.now();
+    for (const [k, v] of peers.entries()) {
+      if (now - v.at > 45000) { peers.delete(k); changed = true; }
+    }
+    if (changed) { drawPeople(); updateChatStatus(); }
+  }
+
+  function allNames() {
+    const names = new Set(contacts);
+    for (const v of peers.values()) names.add(v.name);
+    for (const m of messageStore) {
+      if (lower(m.sender) !== lower(me)) names.add(m.sender);
+      if (lower(m.recipient) !== lower(me)) names.add(m.recipient);
+    }
+    names.delete(me);
+    return [...names].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+  }
+
+  function isOnline(name) {
+    const p = peers.get(lower(name));
+    return !!(p && Date.now() - p.at < 45000);
   }
 
   function drawPeople() {
     const root = $("people");
     const q = $("search").value.toLowerCase().trim();
     root.innerHTML = "";
-    const matches = people.filter((n) => n.toLowerCase().includes(q));
+    const matches = allNames().filter((n) => n.toLowerCase().includes(q));
     if (!matches.length) {
       const p = document.createElement("div");
       p.className = "no-people";
-      p.textContent = people.length
-        ? "No names match your search."
-        : "No contacts yet. Add your friend's name below (they must use the same room code).";
+      p.textContent = "No contacts yet. Add your friend's name below (same room code + password).";
       root.append(p);
       return;
     }
@@ -104,8 +168,7 @@
       b.textContent = n;
       const s = document.createElement("div");
       s.className = "person-sub";
-      const c = connections.get(lower(n));
-      s.textContent = c && c.open ? "Connected" : "Tap to open/connect";
+      s.textContent = isOnline(n) ? "Online" : "Offline / waiting";
       info.append(b, s);
       item.append(a, info);
       item.addEventListener("click", () => openChat(n));
@@ -114,20 +177,17 @@
   }
 
   function conversationMessages(otherName) {
-    const meL = lower(me);
-    const otherL = lower(otherName);
+    const meL = lower(me), otherL = lower(otherName);
     return messageStore.filter((m) => {
-      const s = lower(m.sender);
-      const r = lower(m.recipient);
+      const s = lower(m.sender), r = lower(m.recipient);
       return (s === meL && r === otherL) || (s === otherL && r === meL);
-    }).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+    }).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || String(a.id).localeCompare(String(b.id)));
   }
 
   function scrollMessagesToBottom() {
     const box = $("messages");
     box.scrollTop = box.scrollHeight;
   }
-
   function appendMessage(m) {
     if (!m || !m.id) return;
     if (document.querySelector('[data-message-id="' + CSS.escape(String(m.id)) + '"]')) return;
@@ -145,16 +205,21 @@
     $("messages").append(b);
     scrollMessagesToBottom();
   }
-
   function renderConversation(name) {
     $("messages").innerHTML = '<div class="day-chip">CONVERSATION</div>';
     conversationMessages(name).forEach(appendMessage);
     scrollMessagesToBottom();
   }
-
+  function updateChatStatus() {
+    const el = $("personStatus");
+    if (!selected) return;
+    el.textContent = isOnline(selected) ? "Connected (live)" : "Offline / waiting for connection";
+    el.style.color = isOnline(selected) ? "#6fe3b0" : "";
+  }
   function openChat(name) {
     selected = normalizeName(name);
-    addPerson(selected);
+    contacts.add(selected);
+    saveContacts();
     $("empty").classList.add("hidden");
     $("thread").classList.remove("hidden");
     $("personName").textContent = selected;
@@ -162,323 +227,194 @@
     updateChatStatus();
     renderConversation(selected);
     drawPeople();
-    connectToPeer(selected, false);
-  }
-
-  function updateChatStatus() {
-    const c = selected ? connections.get(lower(selected)) : null;
-    $("personStatus").textContent = c && c.open ? "Connected (live)" : "Offline / waiting for connection";
-    $("personStatus").style.color = c && c.open ? "#6fe3b0" : "";
-  }
-
-  function ensurePeer() {
-    if (peer && !peer.destroyed) return Promise.resolve(peer);
-    return new Promise((resolve, reject) => {
-      if (typeof Peer === "undefined") {
-        reject(new Error("PeerJS library did not load. Check internet connection."));
-        return;
-      }
-      setStatus("Connecting to network...", "warn");
-      const id = myPeerId();
-      const p = new Peer(id, { debug: 0 });
-      let settled = false;
-
-      p.on("open", () => {
-        peer = p;
-        setStatus("Online as " + me + " (room: " + room + ")", "ok");
-        settled = true;
-        resolve(p);
-      });
-
-      p.on("connection", (incoming) => {
-        setupConnection(incoming, "in");
-      });
-
-      p.on("disconnected", () => {
-        setStatus("Disconnected. Trying to reconnect...", "warn");
-        try { p.reconnect(); } catch {}
-      });
-
-      p.on("close", () => {
-        if (peer === p) peer = null;
-        setStatus("Offline", "bad");
-      });
-
-      p.on("error", (err) => {
-        console.error("Peer error", err);
-        const msg = (err && err.type) ? err.type : (err && err.message) || "peer error";
-        if (!settled) {
-          if (msg === "unavailable-id") {
-            setStatus("Name already in use in this room. Choose another name.", "bad");
-            reject(new Error("This name is already being used in this room on another device. Use a different name or close the other session."));
-          } else if (msg === "network" || msg === "server-error" || msg === "socket-error") {
-            setStatus("Network error. Check internet and retry.", "bad");
-            reject(new Error("Could not connect to the signaling server. Check your internet connection."));
-          } else {
-            setStatus("Connection error: " + msg, "bad");
-            reject(new Error("Connection error: " + msg));
-          }
-          settled = true;
-        } else {
-          if (msg === "peer-unavailable") {
-            // Normal when friend is offline; we retry automatically
-            if (selected) setStatus(selected + " is not online yet. Waiting...", "warn");
-            updateChatStatus();
-          } else {
-            setStatus("Network issue: " + msg, "warn");
-          }
-        }
-      });
-    });
-  }
-
-  function isPreferredConnection(name, c) {
-    // Both sides pick the same connection when both initiate at once
-    const wantOutgoing = myPeerId() < peerIdFor(name);
-    return wantOutgoing ? c.__direction === "out" : c.__direction === "in";
-  }
-
-  function setupConnection(c, direction) {
-    if (!c) return;
-    c.__direction = direction;
-    c.on("open", () => {
-      try { c.send({ type: "hello", name: me, room }); } catch {}
-    });
-
-    c.on("data", (data) => handleData(c, data));
-
-    c.on("close", () => {
-      const name = c.__peerName;
-      if (name && connections.get(lower(name)) === c) {
-        connections.delete(lower(name));
-        drawPeople();
-        updateChatStatus();
-      }
-    });
-
-    c.on("error", (err) => {
-      console.error("Conn error", err);
-    });
-  }
-
-  function bindConnection(name, c) {
-    const key = lower(name);
-    if (!isPreferredConnection(name, c)) return false;
-    const old = connections.get(key);
-    if (old && old !== c) {
-      try { old.close(); } catch {}
-    }
-    c.__peerName = name;
-    connections.set(key, c);
-    addPerson(name);
-    drawPeople();
-    updateChatStatus();
-    return true;
-  }
-
-  function handleData(c, data) {
-    if (!data || typeof data !== "object") return;
-    if (data.type === "hello") {
-      const name = normalizeName(data.name);
-      if (name && isValidName(name) && lower(name) !== lower(me)) {
-        const bound = bindConnection(name, c);
-        // reply so both sides know each other
-        try { c.send({ type: "hello-ack", name: me, room }); } catch {}
-        if (!bound) {
-          // Our preferred connection is the other direction
-          addPerson(name);
-          connectToPeer(name, false);
-        }
-      }
-      return;
-    }
-    if (data.type === "hello-ack") {
-      const name = normalizeName(data.name);
-      if (name && isValidName(name) && lower(name) !== lower(me)) {
-        bindConnection(name, c);
-      }
-      return;
-    }
-    if (data.type === "chat") {
-      const sender = normalizeName(data.sender);
-      const recipient = normalizeName(data.recipient);
-      const body = String(data.body || "").trim();
-      if (!sender || !recipient || !body) return;
-      if (lower(recipient) !== lower(me)) return;
-      bindConnection(sender, c);
-      const msg = {
-        id: String(data.id || msgId()),
-        sender: sender,
-        recipient: me,
-        body: body.slice(0, 4000),
-        created_at: data.created_at || nowIso()
-      };
-      storeMessage(msg);
-      if (lower(selected) === lower(sender)) appendMessage(msg);
-      addPerson(sender);
-      return;
-    }
+    publish({ type: "hello", name: me }); // announce so the other side sees us
   }
 
   function storeMessage(msg) {
-    if (!msg || !msg.id) return;
-    if (messageStore.some((m) => m.id === msg.id)) return;
+    if (!msg || !msg.id) return false;
+    if (messageStore.some((m) => m.id === msg.id)) return false;
     messageStore.push(msg);
     if (messageStore.length > 2000) messageStore = messageStore.slice(-2000);
     saveMessages();
+    return true;
   }
 
-  const pending = new Map();
+  function publish(obj) {
+    if (!client || !connected) return false;
+    try {
+      client.publish(topic(), JSON.stringify(obj), { qos: 0 });
+      return true;
+    } catch (e) {
+      console.error("Publish failed", e);
+      return false;
+    }
+  }
+  function publishHello() {
+    publish({ type: "hello", name: me });
+  }
+  function publishHistoryFor(targetName) {
+    const relevant = messageStore.filter((m) => lower(m.sender) === lower(targetName) || lower(m.recipient) === lower(targetName)).slice(-200);
+    if (relevant.length) publish({ type: "history", name: me, to: targetName, messages: relevant });
+  }
 
-  async function connectToPeer(name, manual, silent) {
-    const clean = normalizeName(name);
-    if (!clean || lower(clean) === lower(me)) return;
-    if (!isValidName(clean)) {
-      if (manual) alert("Invalid name.");
-      return;
-    }
-    addPerson(clean);
-    const key = lower(clean);
-    if (pending.has(key) && Date.now() - pending.get(key) < 6000) return;
-    const existing = connections.get(key);
-    if (existing && existing.open) {
+  async function handlePacket(packet) {
+    if (!packet || typeof packet !== "object") return;
+    if (packet.type === "hello") {
+      const name = normalizeName(packet.name);
+      if (!isValidName(name) || lower(name) === lower(me)) return;
+      const firstSeen = !peers.has(lower(name));
+      addPeer(name);
       updateChatStatus();
-      drawPeople();
-      if (manual) setStatus("Already connected to " + clean + ".", "ok");
+      if (firstSeen) {
+        publishHello();
+        publishHistoryFor(name);
+      }
       return;
     }
-    pending.set(key, Date.now());
-    try {
-      await ensurePeer();
-    } catch (e) {
-      pending.delete(key);
-      if (manual) alert(e.message || "Could not connect.");
+    if (packet.type === "history") {
+      const from = normalizeName(packet.name);
+      const to = normalizeName(packet.to);
+      if (lower(to) !== lower(me) || !isValidName(from)) return;
+      addPeer(from);
+      let changed = false;
+      for (const m of (packet.messages || [])) {
+        if (!m || !m.id) continue;
+        const clean = { id: String(m.id), sender: String(m.sender || ""), recipient: String(m.recipient || ""), body: String(m.body || ""), created_at: m.created_at || nowIso() };
+        if (storeMessage(clean)) changed = true;
+      }
+      if (changed && selected && lower(selected) === lower(from)) renderConversation(selected);
       return;
     }
-    const current = connections.get(key);
-    if (current && current.open) {
-      pending.delete(key);
+    if (packet.type === "chat") {
+      const sender = normalizeName(packet.sender);
+      const recipient = normalizeName(packet.recipient);
+      if (!isValidName(sender) || lower(recipient) !== lower(me) || lower(sender) === lower(me)) return;
+      const body = await decryptText(packet.enc);
+      if (body == null) return; // wrong room password or corrupted
+      const msg = {
+        id: String(packet.id || makeId()),
+        sender,
+        recipient: me,
+        body: String(body).slice(0, 4000),
+        created_at: packet.created_at || nowIso()
+      };
+      if (!storeMessage(msg)) return;
+      addPeer(sender);
+      if (selected && lower(selected) === lower(sender)) appendMessage(msg);
       updateChatStatus();
-      if (manual) setStatus("Already connected to " + clean + ".", "ok");
+    }
+  }
+
+  async function connect() {
+    if (client) {
+      try { client.end(true); } catch {}
+      client = null;
+    }
+    connected = false;
+    if (typeof mqtt === "undefined") {
+      setStatus("Could not load chat library. Check internet.", "bad");
       return;
     }
-    if (!silent) setStatus("Connecting to " + clean + "...", "warn");
-    const targetId = peerIdFor(clean);
-    let c;
-    try {
-      c = peer.connect(targetId, { reliable: true });
-    } catch (e) {
-      console.error(e);
-      pending.delete(key);
-      if (manual) alert("Could not start connection.");
-      return;
-    }
-    const clearPending = () => {
-      pending.delete(key);
-      setTimeout(() => {
-        updateChatStatus();
-        drawPeople();
-      }, 400);
-    };
-    setupConnection(c, "out");
-    c.on("open", () => {
-      clearPending();
-      if (bindConnection(clean, c)) setStatus("Connected to " + clean + ".", "ok");
+    cryptoKey = await deriveKey();
+    clientId = CLIENT_PREFIX + Math.random().toString(36).slice(2, 12);
+    setStatus("Connecting...", "warn");
+    const c = mqtt.connect(BROKER, {
+      clientId,
+      clean: true,
+      keepalive: 25,
+      reconnectPeriod: 3000,
+      connectTimeout: 15000,
+      protocolVersion: 4
     });
-    c.on("close", clearPending);
-    c.on("error", clearPending);
+    client = c;
+    c.on("connect", () => {
+      connected = true;
+      setStatus("Online (room: " + room + ")", "ok");
+      c.subscribe(topic(), { qos: 0 }, (err) => {
+        if (err) { setStatus("Could not join room. Retrying...", "bad"); return; }
+        publishHello();
+        for (const n of contacts) publish({ type: "hello", name: me, to: n });
+      });
+    });
+    c.on("reconnect", () => { connected = false; setStatus("Reconnecting...", "warn"); });
+    c.on("offline", () => { connected = false; setStatus("Disconnected. Retrying...", "warn"); });
+    c.on("error", (err) => {
+      console.error("MQTT error", err);
+      setStatus("Connection problem. Retrying...", "warn");
+    });
+    c.on("message", (t, payload) => {
+      if (t !== topic()) return;
+      try { handlePacket(JSON.parse(payload.toString())); } catch {}
+    });
   }
 
-  function sendMessage(body) {
+  async function sendMessage(body) {
     const text = String(body || "").trim();
     if (!text || !selected || !me) return;
-    const c = connections.get(lower(selected));
-    const msg = { id: msgId(), sender: me, recipient: selected, body: text, created_at: nowIso() };
+    const enc = await encryptText(text);
+    const msg = { id: makeId(), sender: me, recipient: selected, body: text, created_at: nowIso() };
     storeMessage(msg);
     appendMessage(msg);
-
-    if (c && c.open) {
-      try {
-        c.send({ type: "chat", id: msg.id, sender: me, recipient: selected, body: text, created_at: msg.created_at });
-      } catch (e) {
-        console.error(e);
-        setStatus("Message saved locally but failed to send. Try reconnect.", "warn");
-      }
-    } else {
-      setStatus("Not connected to " + selected + ". Message saved locally; connect and resend if needed.", "warn");
-      // Try connecting automatically
-      connectToPeer(selected, false);
-    }
+    const ok = publish({ type: "chat", id: msg.id, sender: me, recipient: selected, enc, created_at: msg.created_at });
+    if (!ok) setStatus("Not connected. Message saved locally; will retry when online.", "warn");
   }
 
   function doLogin(name, password, roomCode) {
     const cleanName = normalizeName(name);
-    const cleanRoom = normalizeName(roomCode) || "dragon-room";
-    const pass = String(password || "");
+    const cleanRoom = normalizeName(roomCode);
     if (!isValidName(cleanName)) throw new Error("Use 2-24 letters, numbers, spaces, dots, underscores or hyphens for your name.");
-    if (!/^[\p{L}\p{N} _.-]{2,32}$/u.test(cleanRoom)) throw new Error("Room code must be 2-32 letters/numbers.");
-    if (pass !== SHARED_PASSWORD) throw new Error("Incorrect password.");
+    if (!isValidRoom(cleanRoom)) throw new Error("Room code must be 2-32 letters/numbers/spaces/.-_");
+    if (String(password || "") !== SHARED_PASSWORD) throw new Error("Incorrect password.");
     me = cleanName;
     room = cleanRoom;
     try { localStorage.setItem(ROOM_KEY, room); } catch {}
-    people = loadPeople().filter((n) => lower(n) !== lower(me));
+    messageStore = loadMessages();
+    contacts = loadContacts();
+    peers.clear();
     setSession({ me, room });
     appView();
     drawPeople();
-    ensurePeer().catch((e) => {
-      showLoginError("");
-      setStatus(e.message || "Connection failed.", "bad");
-    });
+    connect().catch((e) => setStatus(e.message || "Could not connect.", "bad"));
   }
 
   // UI events
   $("loginForm").addEventListener("submit", (e) => {
     e.preventDefault();
     showLoginError("");
-    try {
-      doLogin($("displayName").value, $("password").value, $("roomCode").value);
-    } catch (err) {
-      showLoginError(err.message || "Could not sign in.");
-    }
+    try { doLogin($("displayName").value, $("password").value, $("roomCode").value); }
+    catch (err) { showLoginError(err.message || "Could not sign in."); }
   });
-
   $("search").addEventListener("input", drawPeople);
-
   $("sendForm").addEventListener("submit", (e) => {
     e.preventDefault();
     const input = $("messageInput");
     const body = input.value.trim();
     if (!body) return;
-    sendMessage(body);
     input.value = "";
+    sendMessage(body).catch((err) => console.error(err));
     input.focus();
   });
-
-  $("addFriendForm").addEventListener("submit", async (e) => {
+  $("addFriendForm").addEventListener("submit", (e) => {
     e.preventDefault();
     const name = normalizeName($("friendName").value);
     if (!name) return;
     $("friendName").value = "";
-    addPerson(name);
+    if (!isValidName(name)) { alert("Invalid name (2-24 letters/numbers/spaces/.-_)"); return; }
+    contacts.add(name);
+    saveContacts();
     openChat(name);
-    connectToPeer(name, true);
+    publish({ type: "hello", name: me, to: name });
   });
-
   $("copyInfo").addEventListener("click", async () => {
     const text = "Dragon Chat\nRoom code: " + room + "\nMy name: " + me + "\nPassword: " + SHARED_PASSWORD;
-    try {
-      await navigator.clipboard.writeText(text);
-      setStatus("Room info copied. Share it with your friend.", "ok");
-    } catch {
-      prompt("Copy this and share with your friend:", text);
-    }
+    try { await navigator.clipboard.writeText(text); setStatus("Room info copied. Share with your friend.", "ok"); }
+    catch { prompt("Copy this and share with your friend:", text); }
   });
-
   $("logout").addEventListener("click", () => {
-    try { if (peer && !peer.destroyed) peer.destroy(); } catch {}
-    peer = null;
-    connections.clear();
-    pending.clear();
+    try { if (client) { client.publish(topic(), JSON.stringify({ type: "bye", name: me })); client.end(true); } } catch {}
+    client = null;
+    connected = false;
+    peers.clear();
     me = "";
     selected = "";
     room = "";
@@ -492,26 +428,23 @@
     loginView();
   });
 
-  // Auto-retry connecting to the currently open chat while the friend is offline
   setInterval(() => {
-    if (me && selected && peer && !peer.destroyed && peer.open) {
-      const c = connections.get(lower(selected));
-      if (!c || !c.open) connectToPeer(selected, false, true);
-    }
-  }, 8000);
+    if (!me || !connected) return;
+    prunePeers();
+    publishHello();
+  }, 15000);
 
-  // boot
   (function boot() {
     const s = getSession();
-    if (s && s.me && s.room && isValidName(s.me)) {
+    if (s && s.me && s.room && isValidName(s.me) && isValidRoom(s.room)) {
       me = s.me;
       room = s.room;
-      people = loadPeople().filter((n) => lower(n) !== lower(me));
+      messageStore = loadMessages();
+      contacts = loadContacts();
       appView();
       drawPeople();
-      ensurePeer().catch((e) => setStatus(e.message || "Could not connect.", "bad"));
+      connect().catch((e) => setStatus(e.message || "Could not connect.", "bad"));
     } else {
-      // prefill room if saved
       try { const r = localStorage.getItem(ROOM_KEY); if (r) $("roomCode").value = r; } catch {}
       loginView();
     }
