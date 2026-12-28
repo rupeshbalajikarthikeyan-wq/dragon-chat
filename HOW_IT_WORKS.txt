@@ -1,27 +1,25 @@
-﻿DRAGON CHAT - HOW IT WORKS (Web-only, cross-device)
+﻿DRAGON CHAT (NEON) - HOW IT WORKS (Web-only, across devices)
 
 1. WHAT THIS IS
-Dragon Chat is a webpage. You do NOT need Node.js and you do NOT need to install any software.
-It works in the browser on two different devices (phone, laptop, tablet) using the internet.
-Messages go directly between the two browsers (peer-to-peer / WebRTC). No chat server stores your messages.
+Dragon Chat is a blue/neon webpage. You do NOT need Node.js and you do NOT need to install
+any software. It works in the browser on two different devices (phone, laptop, tablet)
+using the internet. Messages and files are encrypted in your browser before they are sent.
 
 2. FILES YOU NEED
 - public/index.html  (the page)
-- public/style.css   (the design)
-- public/app.js      (the chat logic)
+- public/style.css   (the blue/neon design)
+- public/app.js      (the chat, history, file and password logic)
 Keep all three files together in the same folder.
 
-3. FIRST: PUT THE FILES ONLINE (so your friend can open them)
-A plain file on your computer (C:\...) cannot be opened by your friend's phone directly.
+3. PUT THE FILES ONLINE (so your friend can open them)
+A file on your computer (C:\...) cannot be opened by your friend's phone directly.
 You need a public web address. Easiest free options (no coding / no Node.js):
-  a) GitHub Pages: upload the "public" folder to a GitHub repository, then enable
-     Settings -> Pages -> Deploy from a branch -> main / root.
-     You get a link like: https://YOURNAME.github.io/REPO/
-  b) Netlify Drop: go to https://app.netlify.com/drop and drag the "public" folder there.
-     You get a link like: https://random-name.netlify.app/
+  a) GitHub Pages (already set up for this project):
+     https://rupeshbalajikarthikeyan-wq.github.io/dragon-chat/
+     Repo: https://github.com/rupeshbalajikarthikeyan-wq/dragon-chat
+  b) Netlify Drop: https://app.netlify.com/drop and drag the "public" folder there.
   c) Vercel / Cloudflare Pages also work the same way (upload the "public" folder).
 Both you and your friend must open the SAME https link in your browsers.
-(An HTTPS link is recommended; some browsers block direct connections on plain http or file://.)
 
 4. HOW TO CHAT (step by step)
 Device 1 (you):
@@ -31,7 +29,6 @@ Device 1 (you):
   4. Password: 232722
   5. Click Continue.
   6. Click "Copy invite text" and send it to your friend (WhatsApp, SMS, etc.).
-     It contains: Room code, your name, and the password.
 
 Device 2 (your friend):
   1. Open the SAME web link.
@@ -42,36 +39,71 @@ Device 2 (your friend):
   6. In "Friend's display name" type Alex and press + (or click Alex in the list).
   7. Chat!
 
-5. HOW IT CONNECTS (simple explanation)
-- Each browser gets a unique address on the public PeerJS signaling server based on
-  the room code + your display name (example: dragonchat-v1-dragon-room-xxxx-alex-yyyy).
-- The signaling server only introduces the two browsers to each other. It never sees your messages.
-- After the introduction, the browsers create a direct WebRTC data channel using STUN (Google STUN).
-- Your text messages travel directly from one device to the other.
-- Messages are also saved in each browser's localStorage, so you can see old chats after refreshing.
-  Clearing browser data deletes the local chat history.
+5. YOUR OLD CHATS (SAME NAME = SAME HISTORY)
+- Chat history is saved in your browser under your display name.
+- Log out, close the tab, or open the site later: enter the SAME display name (and room code)
+  and your old conversations open automatically.
+- If you use a different name, you get a separate chat history for that name.
+- When both people are online in the same room, they also exchange recent history, so a friend
+  who opens their own name on a different device can receive their earlier messages.
+- Clearing browser data (site data / cache / localStorage) deletes the local history.
 
-6. RULES / IMPORTANT NOTES
-- Both people must be online at the same time to send live messages. If one is offline,
-  messages typed while offline are only saved locally; they are not delivered later.
-- Both people must use the same Room code and the same password (232722).
-- Display names must be unique inside a room (2-24 letters/numbers/spaces/.-_).
-  If someone else is already using your name in that room, choose a different name.
-- The password is shared, so it is not real identity protection. Anyone with the room code
-  and password can join the room. Choose a private room code if you want more privacy.
-- Some restrictive mobile networks / corporate Wi-Fi / symmetric NAT block direct WebRTC
-  connections. If it stays "Offline / waiting for connection", try a different network
-  (for example mobile data instead of Wi-Fi) or a different browser.
-- Internet access is needed to load PeerJS from unpkg.com and to connect to the signaling server.
+6. SHARING FILES (UP TO 25 GB)
+- In an open conversation, click the paperclip (📎) button at the bottom left of the message box.
+- Pick any file (the app allows files up to 25 GB). A file bubble with a progress bar appears.
+- The file is split into encrypted 64 KB chunks and sent through the public relay while both
+  people are online. Keep the tab open until it reaches 100%.
+- On the receiver side:
+  * Chrome / Edge: click "Save to disk" to stream incoming chunks straight to your hard drive.
+    This is the recommended way for large files.
+  * Other browsers: the file is collected in memory (up to 200 MB) and then you click
+    "Download". Files larger than 200 MB need a browser with "Save to disk" support.
+- IMPORTANT REALITY CHECK: selecting/attempting up to 25 GB is supported, but a free public
+  relay is not built for 25 GB transfers. Expect very slow transfers, and the public broker may
+  disconnect on huge files. Text and small/medium files (a few MB to tens of MB) work best.
+  Truly large 25 GB sharing needs your own server or a direct high-speed connection.
 
-7. TROUBLESHOOTING
-- "Name already in use" -> someone/another tab is using that name in the room; use another name.
-- Stuck on "Connecting to network..." -> no internet or the public signaling server is busy;
-  wait and retry, or check browser console (F12).
-- Stuck on "Offline / waiting for connection" -> make sure room code and friend's name match
-  exactly, and both are online; try clicking the friend's name again with the + button.
-- On mobile, the sidebar is narrow: use the "+ Friend" input at the bottom to add your friend.
+7. OWNER PASSWORD CHANGE
+- Default password: 232722
+- Owner code: rupeshbalaji 2400
+- To change the password:
+  a) On the login screen, click "⚙ Owner settings (change password)", enter the owner code,
+     then type the new password twice and click "Change password".
+  b) While logged in, click the ⚙ button at the top right of the sidebar and do the same.
+- Friends already connected in the room receive the new password automatically (it is sent
+  encrypted with the old password) and their app updates itself.
+- If a friend was offline or at the login screen, tell them the new password (the app also
+  updates the login screen automatically while it is open).
+- Note: because this is a browser-only app with no server, the owner code lives in the web
+  page itself; it protects against casual changes, not against someone reading the source.
 
-8. OLD NODE.JS FILES
+8. HOW IT CONNECTS (simple explanation)
+- The page loads mqtt.js from unpkg.com and connects to the free public MQTT broker
+  wss://broker.hivemq.com:8884/mqtt.
+- Everyone in the same room subscribes to the same topic (based on the room code).
+- Text messages and file chunks are encrypted with AES-GCM using a key derived from the room
+  code + password (PBKDF2) before being published; they are decrypted only in the browser.
+- There is no custom chat server and no account. Internet is required.
+
+9. RULES / IMPORTANT NOTES
+- Both people must be online at the same time for live delivery. Messages sent while the other
+  person is offline are saved locally on your device and delivered when they come online
+  through history exchange.
+- Both people must use the same Room code and the same current password.
+- Display names: 2-24 letters, numbers, spaces, dots, underscores or hyphens. Two different
+  people in the same room should not use the exact same name.
+- Anyone with the room code and password can join the room. Pick a private room code.
+
+10. TROUBLESHOOTING
+- "Could not load chat library" -> no internet or unpkg.com blocked; check connection and reload.
+- Status stays "Connecting..." -> public broker busy or blocked by your network; wait or retry,
+  or check the browser console (F12).
+- Friend cannot see your message -> check that Room code, password and friend's display name
+  match exactly, and both show "Online".
+- File stuck at low % -> public broker limit or tab closed/backgrounded; try a smaller file,
+  keep the tab active, or use Chrome/Edge "Save to disk".
+- Password changed and friend is stuck -> ask them to refresh and enter the new password.
+
+11. OLD NODE.JS FILES
 The folder also contains server.js, package.json, .env.example (the old Node.js version).
 Those are NOT used by this web-only app. You can ignore them.

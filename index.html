@@ -3,19 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#075e54">
-  <title>Dragon Chat</title>
+  <meta name="theme-color" content="#050b1a">
+  <title>Dragon Chat — Neon</title>
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
   <div id="login" class="login-screen">
     <div class="login-card">
       <div class="brand-mark">D</div>
-      <div class="eyebrow">A PRIVATE SPACE TO CONNECT</div>
+      <div class="eyebrow">A PRIVATE NEON SPACE TO CONNECT</div>
       <h1>Dragon Chat</h1>
-      <p class="sub">Simple conversations. Wherever you are.</p>
+      <p class="sub">Your chats &amp; files, wherever you sign in with your name.</p>
       <form id="loginForm">
-        <label for="displayName">Your display name</label>
+        <label for="displayName">Your display name <span class="label-hint">(same name = your old chats)</span></label>
         <input id="displayName" maxlength="24" placeholder="e.g. Alex" autocomplete="nickname" required>
 
         <label for="roomCode">Room code <span class="label-hint">(share with your friend)</span></label>
@@ -24,16 +24,37 @@
         <label for="userId">User ID</label>
         <input id="userId" value="dragon" readonly>
 
-        <label for="password">Password</label>
+        <label for="password">Room password</label>
         <input id="password" type="password" value="232722" autocomplete="current-password" required>
 
         <button class="primary full" type="submit">Continue <span>&rarr;</span></button>
         <p id="loginError" class="error" role="alert"></p>
       </form>
-      <div class="login-foot"><span>&#9679;</span> No phone number or OTP required</div>
-      <p class="web-note">Chat across different devices using the same room code and password. Needs an internet connection; messages stay private to your room.</p>
+
+      <div class="owner-toggle-row">
+        <button id="ownerToggle" class="text-link" type="button">&#9881; Owner settings (change password)</button>
+      </div>
+
+      <div id="ownerPanel" class="owner-panel hidden">
+        <div class="owner-title">OWNER ACCESS</div>
+        <p class="owner-hint">Enter the owner code to set a new room password. Friends already connected update automatically.</p>
+        <label for="ownerCode">Owner code</label>
+        <input id="ownerCode" type="password" placeholder="Owner code" autocomplete="off">
+        <div id="ownerUnlockError" class="error"></div>
+        <div id="ownerFields" class="hidden">
+          <label for="newPassword">New password</label>
+          <input id="newPassword" type="text" placeholder="New password" autocomplete="off">
+          <label for="confirmPassword">Confirm new password</label>
+          <input id="confirmPassword" type="text" placeholder="Repeat new password" autocomplete="off">
+          <button id="changePasswordBtn" class="neon-btn full" type="button">Change password</button>
+          <div id="ownerResult" class="owner-result"></div>
+        </div>
+      </div>
+
+      <div class="login-foot"><span>&#9679;</span> No phone number, OTP or Node.js required</div>
+      <p class="web-note">Same name opens your saved chats. Files up to 25 GB can be attached; encrypted chunks travel through a public relay (best for smaller files).</p>
     </div>
-    <p class="under-login">DRAGON CHAT &bull; PRIVATE ONE-TO-ONE MESSAGING</p>
+    <p class="under-login">DRAGON CHAT &bull; NEON ENCRYPTED MESSAGING &bull; NO ACCOUNT NEEDED</p>
   </div>
 
   <div id="app" class="app-shell hidden">
@@ -46,7 +67,10 @@
             <small id="myName">Signed in</small>
           </div>
         </div>
-        <button id="logout" class="icon-button" title="Log out" aria-label="Log out">&#x21B5;</button>
+        <div class="header-actions">
+          <button id="ownerAppToggle" class="icon-button" title="Owner settings" aria-label="Owner settings">&#9881;</button>
+          <button id="logout" class="icon-button" title="Log out" aria-label="Log out">&#x21B5;</button>
+        </div>
       </header>
 
       <div class="status-bar">
@@ -59,6 +83,18 @@
         <div class="share-row"><span>Your name</span><b id="myCode">You</b></div>
         <div id="shareHint" class="share-hint">Share your room code and name with your friend.</div>
         <button id="copyInfo" class="copy-btn" type="button">Copy invite text</button>
+      </div>
+
+      <div id="ownerAppPanel" class="owner-app-panel hidden">
+        <div class="owner-title">OWNER PASSWORD CHANGE</div>
+        <input id="appOwnerCode" type="password" placeholder="Owner code" autocomplete="off">
+        <div id="appUnlockError" class="error"></div>
+        <div id="appOwnerFields" class="hidden">
+          <input id="appNewPassword" type="text" placeholder="New password" autocomplete="off">
+          <input id="appConfirmPassword" type="text" placeholder="Confirm new password" autocomplete="off">
+          <button id="appChangePasswordBtn" class="neon-btn" type="button">Update password</button>
+        </div>
+        <div id="appOwnerResult" class="owner-result"></div>
       </div>
 
       <div class="sidebar-label">MESSAGES</div>
@@ -77,8 +113,8 @@
       <div class="sidebar-bottom">
         <span class="lock">&#128274;</span>
         <div>
-          <b>Encrypted room chat</b>
-          <small>Same room code + password required.</small>
+          <b>Encrypted neon chat</b>
+          <small>Same room + password &bull; files up to 25 GB</small>
         </div>
       </div>
     </aside>
@@ -88,7 +124,7 @@
         <div class="welcome-orb"><span>&#128172;</span></div>
         <h2>Your conversations start here</h2>
         <p>Add your friend's name or pick someone from the list to start chatting.</p>
-        <div class="welcome-note">ENCRYPTED CHAT <i>&bull;</i> NO ACCOUNT NEEDED</div>
+        <div class="welcome-note">ENCRYPTED CHAT <i>&bull;</i> FILES UP TO 25 GB <i>&bull;</i> NO ACCOUNT NEEDED</div>
       </div>
 
       <section id="thread" class="thread hidden">
@@ -105,8 +141,10 @@
           <div class="day-chip">CONVERSATION</div>
         </div>
 
+        <input id="fileInput" type="file" class="hidden">
         <form id="sendForm" class="composer">
-          <input id="messageInput" maxlength="4000" placeholder="Write a message..." autocomplete="off" required>
+          <button id="attachBtn" class="attach-btn" type="button" title="Attach a file (up to 25 GB)" aria-label="Attach file">&#128206;</button>
+          <input id="messageInput" maxlength="4000" placeholder="Write a message or attach a file..." autocomplete="off">
           <button type="submit" aria-label="Send message">&#10148;</button>
         </form>
       </section>
