@@ -4,154 +4,160 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#050b1a">
-  <title>Dragon Chat — Neon</title>
+  <meta name="description" content="Infinity Chatting — Powered by Dragon AI. Private, neon, WhatsApp-style chat and files in your browser.">
+  <title>Infinity Chatting · Powered by Dragon AI</title>
+  <link rel="icon" type="image/png" href="./ball-dragon.png">
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
-  <div id="login" class="login-screen">
-    <div class="login-card">
-      <div class="brand-mark">D</div>
-      <div class="eyebrow">A PRIVATE NEON SPACE TO CONNECT</div>
-      <h1>Dragon Chat</h1>
-      <p class="sub">Your chats &amp; files, wherever you sign in with your name.</p>
-      <form id="loginForm">
-        <label for="displayName">Your display name <span class="label-hint">(same name = your old chats)</span></label>
-        <input id="displayName" maxlength="24" placeholder="e.g. Alex" autocomplete="nickname" required>
 
-        <label for="roomCode">Room code <span class="label-hint">(share with your friend)</span></label>
-        <input id="roomCode" maxlength="32" placeholder="e.g. dragon-room" value="dragon-room" required>
-
-        <label for="userId">User ID</label>
-        <input id="userId" value="dragon" readonly>
-
-        <label for="password">Room password</label>
-        <input id="password" type="password" value="232722" autocomplete="current-password" required>
-
-        <button class="primary full" type="submit">Continue <span>&rarr;</span></button>
-        <p id="loginError" class="error" role="alert"></p>
-      </form>
-
-      <div class="owner-toggle-row">
-        <button id="ownerToggle" class="text-link" type="button">&#9881; Owner settings (change password)</button>
-      </div>
-
-      <div id="ownerPanel" class="owner-panel hidden">
-        <div class="owner-title">OWNER ACCESS</div>
-        <p class="owner-hint">Enter the owner code to set a new room password. Friends already connected update automatically.</p>
-        <label for="ownerCode">Owner code</label>
-        <input id="ownerCode" type="password" placeholder="Owner code" autocomplete="off">
-        <div id="ownerUnlockError" class="error"></div>
-        <div id="ownerFields" class="hidden">
-          <label for="newPassword">New password</label>
-          <input id="newPassword" type="text" placeholder="New password" autocomplete="off">
-          <label for="confirmPassword">Confirm new password</label>
-          <input id="confirmPassword" type="text" placeholder="Repeat new password" autocomplete="off">
-          <button id="changePasswordBtn" class="neon-btn full" type="button">Change password</button>
-          <div id="ownerResult" class="owner-result"></div>
-        </div>
-      </div>
-
-      <div class="login-foot"><span>&#9679;</span> No phone number, OTP or Node.js required</div>
-      <p class="web-note">Same name opens your saved chats. Files up to 25 GB can be attached; encrypted chunks travel through a public relay (best for smaller files).</p>
+<!-- ============ LOGIN ============ -->
+<div id="login" class="login-screen">
+  <div class="login-card">
+    <div class="login-hero">
+      <img src="./ball-dragon.png" alt="Dragon Ball" class="login-ball">
+      <div class="eyebrow">POWERED BY DRAGON AI</div>
+      <h1>Infinity Chatting</h1>
+      <p>Sign in with your own name and password. Your chats, files &amp; groups stay yours.</p>
     </div>
-    <p class="under-login">DRAGON CHAT &bull; NEON ENCRYPTED MESSAGING &bull; NO ACCOUNT NEEDED</p>
-  </div>
 
-  <div id="app" class="app-shell hidden">
-    <aside class="sidebar">
-      <header class="sidebar-header">
-        <div class="brand-inline">
-          <div class="mini-mark">D</div>
-          <div>
-            <b>Dragon Chat</b>
-            <small id="myName">Signed in</small>
-          </div>
+    <form id="loginForm">
+      <label for="displayName">Your display name</label>
+      <input id="displayName" maxlength="24" placeholder="Type your name (e.g. Alex)" autocomplete="off" required>
+
+      <label for="myPassword">Your own password <span class="label-hint">(for this name)</span></label>
+      <input id="myPassword" type="password" placeholder="Type this name's password" autocomplete="off" required>
+
+      <label for="roomCode">Room code <span class="label-hint">(same for everyone)</span></label>
+      <input id="roomCode" maxlength="32" placeholder="Type the room code" autocomplete="off" required>
+
+      <label for="roomKey">Shared room key <span class="label-hint">(for encrypted chat)</span></label>
+      <input id="roomKey" type="password" placeholder="Type the shared room key" autocomplete="off" required>
+
+      <button class="primary full" type="submit">Enter Infinity Chatting <span>&rarr;</span></button>
+      <p id="loginError" class="error" role="alert"></p>
+    </form>
+
+    <div class="owner-toggle-row">
+      <button id="ownerToggle" class="text-link" type="button">&#9881; Master code (reset password / room key)</button>
+    </div>
+    <div id="ownerPanel" class="owner-panel hidden">
+      <p class="owner-hint">Enter the master code (or the standard code) to reset any name's password on this device, or change the room key for everyone online.</p>
+      <label for="masterCode">Master code</label>
+      <input id="masterCode" type="password" placeholder="Type master code" autocomplete="off">
+      <div id="masterError" class="error"></div>
+      <div id="masterFields" class="hidden">
+        <label for="resetName">Name whose password to reset</label>
+        <input id="resetName" placeholder="Display name" autocomplete="off">
+        <label for="resetNewPassword">New password for that name</label>
+        <input id="resetNewPassword" type="text" placeholder="New password (4+ chars)" autocomplete="off">
+        <button id="resetPassBtn" class="neon-btn full" type="button">Reset that name's password</button>
+        <label for="ownerNewKey">New shared room key</label>
+        <input id="ownerNewKey" type="text" placeholder="New room key (4-64 chars)" autocomplete="off">
+        <button id="ownerKeyBtn" class="neon-btn full" type="button">Change room key for everyone</button>
+      </div>
+      <div id="masterResult" class="owner-result"></div>
+    </div>
+
+    <div class="login-foot"><span>&#9679;</span> No phone number, no OTP, no installs — runs in your browser</div>
+  </div>
+  <p class="under-login">INFINITY CHATTING &bull; POWERED BY DRAGON AI &bull; NEON ENCRYPTED MESSAGING</p>
+</div>
+
+<!-- ============ APP ============ -->
+<div id="app" class="app-shell hidden">
+  <aside class="sidebar">
+    <header class="sidebar-header">
+      <div class="brand-inline">
+        <img src="./ball-dragon.png" alt="" class="mini-mark">
+        <div><b>Infinity Chatting</b><small>Powered by Dragon AI</small></div>
+      </div>
+      <div class="header-actions">
+        <button id="ownerAppToggle" class="icon-button" title="Master settings" aria-label="Master settings">&#9881;</button>
+        <button id="logout" class="icon-button" title="Log out" aria-label="Log out">&#x21B5;</button>
+      </div>
+    </header>
+
+    <div class="status-bar">
+      <span id="statusDot" class="status-dot"></span>
+      <span id="statusText" class="status-text">Connecting…</span>
+    </div>
+
+    <div class="me-row" id="meRow" title="Edit your profile">
+      <img id="meAvatar" src="./ball-dragon.png" alt="" class="avatar">
+      <div class="me-info"><b id="myName">You</b><small id="myAbout">Tap to edit profile</small></div>
+      <button id="editProfileBtn" class="small-btn" type="button">Edit</button>
+    </div>
+
+    <div class="chat-tools">
+      <button id="newChatBtn" class="tool-btn" type="button">＋ Chat</button>
+      <button id="newGroupBtn" class="tool-btn" type="button">＋ Group</button>
+      <button id="aiChatBtn" class="tool-btn ai" type="button">✨ AI</button>
+    </div>
+
+    <div class="search-box"><span>&#128269;</span><input id="search" placeholder="Search chats" autocomplete="off"></div>
+
+    <div id="chatList" class="chat-list"></div>
+
+    <div id="ownerAppPanel" class="owner-app-panel hidden">
+      <div class="owner-title">MASTER SETTINGS</div>
+      <input id="appMasterCode" type="password" placeholder="Master code" autocomplete="off">
+      <div id="appMasterError" class="error"></div>
+      <div id="appMasterFields" class="hidden">
+        <input id="appNewKey" type="text" placeholder="New shared room key" autocomplete="off">
+        <button id="appKeyBtn" class="neon-btn" type="button">Change room key</button>
+      </div>
+      <div id="appMasterResult" class="owner-result"></div>
+    </div>
+
+    <div class="sidebar-bottom">
+      <img src="./ball-top.png" alt="" class="lock">
+      <div><b>Infinity Chatting</b><small id="roomLabel">Room</small></div>
+    </div>
+  </aside>
+
+  <main class="main-panel">
+    <div id="empty" class="welcome">
+      <img src="./dragon.jpg" alt="Dragon" class="welcome-dragon">
+      <h2>Infinity Chatting</h2>
+      <p>Powered by Dragon AI · Start a chat, create a group, or tap <b>✨ AI</b> for an automatic chat.</p>
+      <div class="welcome-note">DELETE &bull; FORWARD &bull; GROUPS &bull; OFFLINE DELIVERY &bull; FILES UP TO 25 GB</div>
+    </div>
+
+    <section id="thread" class="thread hidden">
+      <header class="chat-header">
+        <img id="personAvatar" src="./ball-dragon.png" alt="" class="avatar">
+        <div class="chat-person">
+          <b id="personName">Chat</b>
+          <small id="personStatus">Offline / waiting</small>
         </div>
         <div class="header-actions">
-          <button id="ownerAppToggle" class="icon-button" title="Owner settings" aria-label="Owner settings">&#9881;</button>
-          <button id="logout" class="icon-button" title="Log out" aria-label="Log out">&#x21B5;</button>
+          <button id="groupInfoBtn" class="icon-button hidden" title="Group info" aria-label="Group info">&#9432;</button>
+          <button id="clearChatBtn" class="icon-button" title="Clear this chat" aria-label="Clear chat">&#128465;</button>
         </div>
       </header>
 
-      <div class="status-bar">
-        <span id="statusDot" class="status-dot"></span>
-        <span id="statusText" class="status-text">Offline</span>
-      </div>
+      <div id="messages" class="messages"><div class="day-chip">INFINITY CHATTING</div></div>
 
-      <div class="share-card">
-        <div class="share-row"><span>Room</span><b id="roomLabel">Room: dragon-room</b></div>
-        <div class="share-row"><span>Your name</span><b id="myCode">You</b></div>
-        <div id="shareHint" class="share-hint">Share your room code and name with your friend.</div>
-        <button id="copyInfo" class="copy-btn" type="button">Copy invite text</button>
-      </div>
-
-      <div id="ownerAppPanel" class="owner-app-panel hidden">
-        <div class="owner-title">OWNER PASSWORD CHANGE</div>
-        <input id="appOwnerCode" type="password" placeholder="Owner code" autocomplete="off">
-        <div id="appUnlockError" class="error"></div>
-        <div id="appOwnerFields" class="hidden">
-          <input id="appNewPassword" type="text" placeholder="New password" autocomplete="off">
-          <input id="appConfirmPassword" type="text" placeholder="Confirm new password" autocomplete="off">
-          <button id="appChangePasswordBtn" class="neon-btn" type="button">Update password</button>
-        </div>
-        <div id="appOwnerResult" class="owner-result"></div>
-      </div>
-
-      <div class="sidebar-label">MESSAGES</div>
-      <div class="search-box">
-        <span>&#128269;</span>
-        <input id="search" placeholder="Search people">
-      </div>
-
-      <div id="people" class="people-list"></div>
-
-      <form id="addFriendForm" class="add-friend">
-        <input id="friendName" maxlength="24" placeholder="Friend's display name" autocomplete="off">
-        <button type="submit" title="Add / connect to friend">+</button>
+      <input id="fileInput" type="file" class="hidden">
+      <form id="sendForm" class="composer">
+        <button id="attachBtn" class="attach-btn" type="button" title="Attach a file (up to 25 GB)" aria-label="Attach file">&#128206;</button>
+        <input id="messageInput" maxlength="4000" placeholder="Write a message…" autocomplete="off">
+        <button type="submit" aria-label="Send message">&#10148;</button>
       </form>
+    </section>
+  </main>
+</div>
 
-      <div class="sidebar-bottom">
-        <span class="lock">&#128274;</span>
-        <div>
-          <b>Encrypted neon chat</b>
-          <small>Same room + password &bull; files up to 25 GB</small>
-        </div>
-      </div>
-    </aside>
-
-    <main class="main-panel">
-      <div id="empty" class="welcome">
-        <div class="welcome-orb"><span>&#128172;</span></div>
-        <h2>Your conversations start here</h2>
-        <p>Add your friend's name or pick someone from the list to start chatting.</p>
-        <div class="welcome-note">ENCRYPTED CHAT <i>&bull;</i> FILES UP TO 25 GB <i>&bull;</i> NO ACCOUNT NEEDED</div>
-      </div>
-
-      <section id="thread" class="thread hidden">
-        <header class="chat-header">
-          <div id="personAvatar" class="avatar">?</div>
-          <div class="chat-person">
-            <b id="personName">Person</b>
-            <small><span class="online-dot"></span> <span id="personStatus">Offline / waiting for connection</span></small>
-          </div>
-          <div class="header-tag">DRAGON CHAT</div>
-        </header>
-
-        <div id="messages" class="messages">
-          <div class="day-chip">CONVERSATION</div>
-        </div>
-
-        <input id="fileInput" type="file" class="hidden">
-        <form id="sendForm" class="composer">
-          <button id="attachBtn" class="attach-btn" type="button" title="Attach a file (up to 25 GB)" aria-label="Attach file">&#128206;</button>
-          <input id="messageInput" maxlength="4000" placeholder="Write a message or attach a file..." autocomplete="off">
-          <button type="submit" aria-label="Send message">&#10148;</button>
-        </form>
-      </section>
-    </main>
+<!-- ============ MODALS ============ -->
+<div id="modal" class="histmodal hidden">
+  <div class="histpanel">
+    <div class="hist-head"><b id="modalTitle">Title</b><button class="mini ghost" id="modalClose" type="button">✕</button></div>
+    <div id="modalBody"></div>
   </div>
+</div>
 
-  <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
-  <script src="./app.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script src="./app.js"></script>
 </body>
 </html>
