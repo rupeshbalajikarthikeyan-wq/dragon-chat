@@ -1,38 +1,54 @@
-﻿/* Infinity Chatting — Powered by Dragon AI
-   Web-only WhatsApp-style chat: per-name passwords, groups, delete, forward,
-   profile editing, offline delivery, encrypted files up to 25 GB, AI auto-chat. */
+﻿/* Infinity Chatting — Powered by Dragon AI (v5: synced across every device)
+   Persistent encrypted room state is stored as retained MQTT messages on the
+   public relay, so the same name + password restores all chats, profile, groups,
+   contacts and small files on ANY browser/device. No Node.js, no custom server. */
 (function () {
   "use strict";
 
   const $ = (id) => document.getElementById(id);
   const BROKER = "wss://broker.hivemq.com:8884/mqtt";
-  const CLIENT_PREFIX = "infinity-v4-";
+  const CLIENT_PREFIX = "infinity-v5-";
   const MASTER_CODE = "rupeshbalaji 2400";
+  const STANDARD_CODE = "232722";
   const AI_NAME = "Dragon AI";
   const AI_KEY = "__ai__";
   const CHUNK_SIZE = 64 * 1024;
+  const SHARD_PLAIN = 100 * 1024;
   const MAX_FILE_BYTES = 25 * 1024 * 1024 * 1024;
+  const RETAIN_FILE_LIMIT = 512 * 1024;
   const MEMORY_FILE_LIMIT = 200 * 1024 * 1024;
   const AVATARS = ["ball-dragon.png", "ball-top.png", "dragon.jpg"];
-
-  const PROFILES_KEY = "ic_v4_profiles";
-  const ROOM_KEY = "ic_v4_room";
-  const ROOM_PASS_KEY = "ic_v4_room_pass";
-  const SESSION_KEY = "ic_v4_session";
+  const ROOM_PASS_KEY = "ic_v5_room_pass";
+  const SESSION_KEY = "ic_v5_session";
+  const MIGRATE_KEY = "ic_v5_migrated";
 
   let me = "", room = "", selected = "", chatKind = "dm"; // dm | group | ai
   let client = null, loginClient = null, connected = false, cryptoKey = null;
+  let sessionHash = "";
   let peers = new Map();       // nameLower -> {name, at}
   let transfers = new Map();   // transferId -> state
-  let pending = [];            // offline packet queue in this session
-  let activeModal = null;
+  let retainedFiles = new Map(); // transferId -> {meta, parts:Map}
+  let replyTo = null;
+  let loginDebounce = null;
+  let buckets = new Map();     // version -> {total, parts:Map, ts}
+  let loginBuckets = new Map();
+  let loginState = null;
+  let loginRoom = "";
+  let loadedVersion = 0;
+  let shardCount = 0;
+  let dirty = false, saving = false, saveQueued = false, saveTimer = null;
 
-  // ---------- helpers ----------
+  // Shared state (persisted on the relay for everyone in this room)
+  let shared = blankState();
+  let messageStore = [], contacts = new Set(), groups = [], unread = {};
+
+  function blankState(){return {v:0,updatedAt:"",profiles:{},contacts:{},groups:[],messages:[],unread:{}}}
   const lower = s => String(s || "").toLowerCase();
   const trim = s => String(s || "").trim();
   const isValidName = s => /^[\p{L}\p{N} _.-]{2,24}$/u.test(s);
   const isValidRoom = s => /^[\p{L}\p{N} _.-]{2,32}$/u.test(s);
-  const isMaster = v => { const x=lower(trim(v)); return x===lower(MASTER_CODE)||x==="232722"; };
+  const isMaster = v => lower(trim(v)) === lower(MASTER_CODE);
+  const isMasterOrStandard = v => isMaster(v) || trim(v) === STANDARD_CODE;
   const nowIso = () => new Date().toISOString();
   const uid = (p) => p + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
   const esc = s => String(s || "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -45,136 +61,332 @@
   function fmtSize(b){const n=Number(b)||0;if(n<1024)return n+" B";if(n<1048576)return (n/1024).toFixed(1)+" KB";if(n<1073741824)return (n/1048576).toFixed(1)+" MB";return (n/1073741824).toFixed(2)+" GB"}
   function timeLabel(iso){const d=new Date(iso||Date.now());return isNaN(d.getTime())?"":d.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}
   function shortTime(iso){const d=new Date(iso||Date.now());if(isNaN(d.getTime()))return "";const t=d.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});const today=new Date().toDateString()===d.toDateString();return today?t:d.toLocaleDateString([],{day:"2-digit",month:"2-digit"})}
-  function avatarSrc(name){
-    if(name===AI_NAME)return "./dragon.jpg";
-    const p=profileOf(name);
-    if(p&&p.avatar)return p.avatar;
-    return "./ball-dragon.png";
-  }
   function getLS(k,def){try{const v=localStorage.getItem(k);return v==null?def:JSON.parse(v)}catch{return def}}
   function setLS(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch{}}
   function setSession(v){try{v?sessionStorage.setItem(SESSION_KEY,JSON.stringify(v)):sessionStorage.removeItem(SESSION_KEY)}catch{}}
   function getSession(){try{return JSON.parse(sessionStorage.getItem(SESSION_KEY)||"null")}catch{return null}}
-  function chatKey(){return "dm:"+lower(selected)}
-  function msgsKey(name){return "ic_v4_chats_"+slug(name)}
-  function contactsKey(name){return "ic_v4_contacts_"+slug(name)}
-  function groupsKey(name){return "ic_v4_groups_"+slug(name)}
-  function unreadKey(name){return "ic_v4_unread_"+slug(name)}
-  function pendingKey(name){return "ic_v4_pending_"+slug(name)}
-  function topic(){return "infinitychat/v4/"+slug(room)+"/messages"}
-
-  function loadProfiles(){return getLS(PROFILES_KEY,{})}
-  function saveProfiles(p){setLS(PROFILES_KEY,p)}
-  function profileOf(name){const ps=loadProfiles();return ps[slug(name)]||null}
-  function saveProfile(name,patch){
-    const ps=loadProfiles(),k=slug(name);
-    ps[k]=Object.assign({name,password:"",avatar:"./ball-dragon.png",about:"Hey! I'm on Infinity Chatting."},ps[k]||{},patch,{name});
-    saveProfiles(ps);return ps[k];
-  }
-  function loadMessages(){return me?getLS(msgsKey(me),[]):[]}
-  function saveMessages(){if(me)setLS(msgsKey(me),messageStore)}
-  function loadContacts(){return me?new Set(getLS(contactsKey(me),[])):new Set()}
-  function saveContacts(){if(me)setLS(contactsKey(me),[...contacts])}
-  function loadGroups(){return me?getLS(groupsKey(me),[]):[]}
-  function saveGroups(){if(me)setLS(groupsKey(me),groups)}
-  function loadUnread(){return me?getLS(unreadKey(me),{}):{}}
-  function saveUnread(){if(me)setLS(unreadKey(me),unread)}
   function roomPassword(){try{return localStorage.getItem(ROOM_PASS_KEY)||""}catch{return ""}}
-  function setRoomPassword(p,r){try{localStorage.setItem(ROOM_PASS_KEY,p)}catch{};const target=r||room||trim(($("roomCode")||{}).value)||room;cryptoKey=deriveKey(p,target)}
-  function loadPending(){return me?getLS(pendingKey(me),[]):[]}
-  function savePending(){if(me)setLS(pendingKey(me),pending.slice(0,200))}
-
-  let messageStore=[], contacts=new Set(), groups=[], unread={};
-  let ownerUnlocked=false, appOwnerUnlocked=false, loginDebounce=null;
+  function storeTopic(r){return "infinitychat/v5/"+slug(r||room)+"/store/"}
+  function liveTopic(r){return "infinitychat/v5/"+slug(r||room)+"/live"}
+  function fileTopic(r){return "infinitychat/v5/"+slug(r||room)+"/files/"}
+  function status(text,kind){
+    const el=$("statusText");if(el){el.textContent=text;el.className="status-text "+(kind||"")}
+    const d=$("statusDot");if(d)d.className="status-dot "+(kind||"");
+  }
 
   // ---------- crypto ----------
   function toB64(bytes){let s="";const a=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes);for(let i=0;i<a.length;i++)s+=String.fromCharCode(a[i]);return btoa(s)}
   function fromB64(b64){const s=atob(b64),a=new Uint8Array(s.length);for(let i=0;i<s.length;i++)a[i]=s.charCodeAt(i);return a}
   async function deriveKey(pass,r){
     const m=await crypto.subtle.importKey("raw",new TextEncoder().encode((r||room)+"|"+pass),"PBKDF2",false,["deriveKey"]);
-    return crypto.subtle.deriveKey({name:"PBKDF2",salt:new TextEncoder().encode("infinity-chatting-v4"),iterations:100000,hash:"SHA-256"},m,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+    return crypto.subtle.deriveKey({name:"PBKDF2",salt:new TextEncoder().encode("infinity-chatting-v5"),iterations:100000,hash:"SHA-256"},m,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+  }
+  async function passHash(name,pass){
+    const bytes=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("ic-v5-pass|"+lower(trim(name))+"|"+pass));
+    return toB64(new Uint8Array(bytes));
   }
   async function encWith(key,data){const iv=crypto.getRandomValues(new Uint8Array(12));const e=await crypto.subtle.encrypt({name:"AES-GCM",iv},key,data);return {iv:toB64(iv),data:toB64(new Uint8Array(e))}}
   async function decWith(key,p){if(!p||!p.iv||!p.data)return null;try{return new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv:fromB64(p.iv)},key,fromB64(p.data)))}catch{return null}}
   async function encText(text){return encWith(cryptoKey,new TextEncoder().encode(text))}
   async function decText(p){const b=await decWith(cryptoKey,p);return b==null?null:new TextDecoder().decode(b)}
 
-  // ---------- MQTT ----------
-  function publishOn(obj,mq,t){if(!mq||!mq.connected)return false;try{mq.publish(t,JSON.stringify(obj),{qos:0});return true}catch{return false}}
-  function publish(obj){return publishOn(obj,client,topic())}
-  function status(text,kind){
-    const el=$("statusText");if(el){el.textContent=text;el.className="status-text "+(kind||"")}
-    const d=$("statusDot");if(d)d.className="status-dot "+(kind||"");
+  // ---------- shared state helpers ----------
+  function applyState(){
+    if(!Array.isArray(shared.messages))shared.messages=messageStore;
+    messageStore=shared.messages;
+    if(!Array.isArray(shared.groups))shared.groups=groups;
+    if(!shared.profiles||typeof shared.profiles!=="object")shared.profiles={};
+    if(!shared.contacts||typeof shared.contacts!=="object")shared.contacts={};
+    if(!shared.unread||typeof shared.unread!=="object")shared.unread={};
+    groups=shared.groups;
+    unread=shared.unread[slug(me)]||{};
+    shared.unread[slug(me)]=unread;
+    const cs=new Set(Array.isArray(shared.contacts[slug(me)])?shared.contacts[slug(me)]:[]);
+    for(const m of messageStore){
+      if(m.deleted==="everyone")continue;
+      if(m.group){const g=groupOf(m.group);if(g)g.members.forEach(x=>{if(lower(x)!==lower(me))cs.add(x)})}
+      else{
+        const other=lower(m.sender)===lower(me)?m.recipient:m.sender;
+        if(other&&lower(other)!==lower(me)&&other!==AI_NAME)cs.add(other);
+      }
+    }
+    contacts=cs;
+    shared.contacts[slug(me)]=[...contacts];
+    renderChatList();
+    if(selected)renderMessages();
   }
-  function startLoginListener(){
-    stopLoginListener();
-    if(typeof mqtt==="undefined")return;
-    const r=trim($("roomCode").value);if(!r)return;
-    const p=trim($("roomKey").value);if(!p)return;
-    const oldRoom=room;room=r;
-    const c=mqtt.connect(BROKER,{clientId:CLIENT_PREFIX+"login-"+Math.random().toString(36).slice(2,10),clean:true,keepalive:25,reconnectPeriod:5000,connectTimeout:10000,protocolVersion:4});
-    loginClient=c;
+  function markDirty(){dirty=true;scheduleSave()}
+  function syncLocals(){
+    shared.messages=messageStore;shared.groups=groups;shared.unread[slug(me)]=unread;
+    shared.contacts[slug(me)]=[...contacts];
+  }
+  function scheduleSave(){if(!me)return;clearTimeout(saveTimer);saveTimer=setTimeout(()=>persistState(),500)}
+  async function persistState(){
+    if(!client||!connected||!cryptoKey||!me)return;
+    if(saving){saveQueued=true;return}
+    saving=true;
+    try{
+      do{
+        saveQueued=false;
+        syncLocals();
+        shared.v=Math.max(shared.v,Date.now())+1;
+        shared.updatedAt=nowIso();
+        const raw=JSON.stringify(shared);
+        const chunks=[];
+        for(let i=0;i<raw.length;i+=SHARD_PLAIN)chunks.push(raw.slice(i,i+SHARD_PLAIN));
+        if(!chunks.length)chunks.push(raw);
+        const total=chunks.length;
+        for(let i=0;i<total;i++){
+          const enc=await encWith(cryptoKey,new TextEncoder().encode(chunks[i]));
+          if(!await publishQos({i,total,v:shared.v,enc},storeTopic()+i,0,true))return;
+        }
+        for(let i=total;i<shardCount;i++)await publishRaw("",storeTopic()+i,0,true);
+        shardCount=total;dirty=false;loadedVersion=Math.max(loadedVersion,shared.v);
+      }while(saveQueued);
+      status("Online · Room: "+room+" · Synced ✓","ok");
+    }catch{status("Sync retrying…","warn")}
+    finally{saving=false}
+  }
+  function publishRaw(payload,t,qos,retain){
+    return new Promise(res=>{
+      if(!client||!client.connected)return res(false);
+      let done=false;
+      const finish=v=>{if(!done){done=true;clearTimeout(timer);res(v)}};
+      const timer=setTimeout(()=>finish(false),8000);
+      try{client.publish(t,payload,{qos:qos||0,retain:!!retain},err=>finish(!err))}catch{finish(false)}
+    });
+  }
+  function publishQos(obj,t,qos,retain){return publishRaw(JSON.stringify(obj),t,qos,retain)}
+  function publishLive(obj){return publishRaw(JSON.stringify(obj),liveTopic(),0,false)}
+  function mergeState(remote){
+    if(!remote||typeof remote!=="object")return false;
+    let changed=false;
+    // profiles: newer updatedAt wins
+    for(const [k,p] of Object.entries(remote.profiles||{})){
+      const cur=shared.profiles[k];
+      if(!cur||String(p.updatedAt||"")>String(cur.updatedAt||"")){shared.profiles[k]=p;changed=true}
+    }
+    // groups: newer updatedAt wins
+    for(const g of (remote.groups||[])){
+      const idx=groups.findIndex(x=>x.id===g.id);
+      if(idx<0){groups.push(g);changed=true}
+      else if(String(g.updatedAt||"")>String(groups[idx].updatedAt||"")){groups[idx]=g;changed=true}
+    }
+    // messages: union by id; delete markers never undone
+    const byId=new Map(messageStore.map(m=>[m.id,m]));
+    for(const m of (remote.messages||[])){
+      if(!m||!m.id)continue;
+      const cur=byId.get(m.id);
+      if(!cur){byId.set(m.id,m);changed=true}
+      else if((m.deleted==="everyone"&&cur.deleted!=="everyone")||String(m.updatedAt||"")>String(cur.updatedAt||"")){
+        byId.set(m.id,m);changed=true;
+      }
+    }
+    if(byId.size!==messageStore.length)changed=true;
+    messageStore=[...byId.values()].sort((a,b)=>String(a.created_at||"").localeCompare(String(b.created_at||""))||String(a.id).localeCompare(String(b.id)));
+    shared.messages=messageStore;
+    shared.groups=groups;
+    // per-name contacts & unread
+    for(const [k,v] of Object.entries(remote.contacts||{})){
+      const cur=shared.contacts[k];
+      if(!cur||JSON.stringify(cur)!==JSON.stringify(v)){shared.contacts[k]=v;changed=true}
+    }
+    for(const [k,v] of Object.entries(remote.unread||{})){
+      const cur=shared.unread[k];
+      if(!cur||JSON.stringify(cur)!==JSON.stringify(v)){shared.unread[k]=v;changed=true}
+    }
+    // If local holds newer items that the remote snapshot lacks, republish the union
+    const rp=remote.profiles||{},rg=remote.groups||[],rm=new Set((remote.messages||[]).map(m=>m.id));
+    let localAdvance=false;
+    for(const [k,p] of Object.entries(shared.profiles||{}))if(!rp[k]||String(p.updatedAt||"")>String(rp[k].updatedAt||""))localAdvance=true;
+    for(const g of groups){const o=rg.find(x=>x.id===g.id);if(!o||String(g.updatedAt||"")>String(o.updatedAt||""))localAdvance=true}
+    for(const m of messageStore)if(!rm.has(m.id))localAdvance=true;
+    return changed||localAdvance;
+  }
+  function profileOf(name){return shared.profiles[slug(name)]||null}
+  function saveProfile(name,patch){
+    const k=slug(name),cur=shared.profiles[k]||{};
+    shared.profiles[k]=Object.assign({name,passHash:"",avatar:"./ball-dragon.png",about:"Hey! I'm on Infinity Chatting."},cur,patch,{name,updatedAt:nowIso()});
+    markDirty();return shared.profiles[k];
+  }
+  function avatarSrc(name){
+    if(name===AI_NAME)return "./dragon.jpg";
+    const p=profileOf(name);
+    return (p&&p.avatar)||"./ball-dragon.png";
+  }
+  function groupOf(id){return groups.find(g=>g.id===id)||null}
+  function isMember(g,name){return !!(g&&g.members.some(m=>lower(m)===lower(name||me)))}
+  function isOnline(name){const p=peers.get(lower(name));return !!(p&&Date.now()-p.at<45000)}
+  function publishGroupChange(g){g.updatedAt=nowIso();markDirty();publishLive({type:"group",group:g})}
+
+  // ---------- retained store reader ----------
+  async function consumeBucket(v,b,mq,key,onState,roomSlug){
+    if(!b||b.parts.size<b.total)return null;
+    let raw="";
+    for(let i=0;i<b.total;i++){
+      const enc=b.parts.get(i);if(!enc)return null;
+      const bytes=await decWith(key,enc);if(!bytes)return null;
+      raw+=new TextDecoder().decode(bytes);
+    }
+    let obj;try{obj=JSON.parse(raw)}catch{return null}
+    if(!obj||typeof obj!=="object"||!Array.isArray(obj.messages))return null;
+    onState(obj,v,b.total);
+    return obj;
+  }
+  function handleStoreMessage(topicName,payload,bucketMap,mq,key,onState,roomSlug){
+    if(!payload||!payload.length)return;
+    let pk;try{pk=JSON.parse(payload.toString())}catch{return}
+    if(!pk||typeof pk.v!=="number"||!pk.enc)return;
+    const v=pk.v,b=bucketMap.get(v)||{total:Math.max(1,pk.total||1),parts:new Map(),ts:Date.now()};
+    b.total=Math.max(b.total,Math.max(1,pk.total||1));
+    b.parts.set(Number(pk.i)||0,pk.enc);
+    bucketMap.set(v,b);
+    if(b.parts.size>=b.total){
+      bucketMap.delete(v);
+      consumeBucket(v,b,mq,key,onState,roomSlug).catch(()=>{});
+    }
+    // prune old incomplete buckets
+    for(const [vv,bb] of bucketMap)if(vv<v-2||(Date.now()-bb.ts)>60000)bucketMap.delete(vv);
+  }
+
+  // ---------- MQTT connection ----------
+  function mqttConnect(prefix){
+    if(typeof mqtt==="undefined")return null;
+    return mqtt.connect(BROKER,{clientId:CLIENT_PREFIX+prefix+"-"+Math.random().toString(36).slice(2,10),
+      clean:true,keepalive:25,reconnectPeriod:3000,connectTimeout:15000,protocolVersion:4});
+  }
+  function waitFor(predicate,ms){
+    return new Promise(res=>{
+      if(predicate())return res(true);
+      const t=Date.now(),i=setInterval(()=>{if(predicate()){clearInterval(i);res(true)}else if(Date.now()-t>ms){clearInterval(i);res(false)}},100);
+    });
+  }
+  async function enterApp(name,r,roomKey,expectedHash,seed){
+    me=name;room=r;
+    try{localStorage.setItem(ROOM_PASS_KEY,roomKey)}catch{}
+    cryptoKey=await deriveKey(roomKey,r);
+    buckets.clear();loadedVersion=0;shardCount=0;dirty=false;peers.clear();transfers.clear();retainedFiles.clear();
+    if(seed&&seed.v){shared=seed;loadedVersion=seed.v;foundState=true;applyState();}
+    status("Loading synced chats…","warn");
+    const c=mqttConnect("app");client=c;connected=false;
     c.on("connect",async()=>{
-      const k=await deriveKey(p,r);
-      if(loginClient!==c){c.end(true);return}
-      const t="infinitychat/v4/"+slug(r)+"/messages";
-      c.subscribe(t,{qos:0},err=>{
-        if(err)return;
-        c.on("message",async(topicName,payload)=>{
-          if(topicName!==t)return;
-          try{
-            const pk=JSON.parse(payload.toString());
-            if(pk.type!=="room-key-change")return;
-            const bytes=await decWith(k,pk.encOld);if(!bytes)return;
-            const info=JSON.parse(new TextDecoder().decode(bytes));
-            if(info&&info.newKey&&info.newKey!==roomPassword()){
-              setRoomPassword(info.newKey,r);
-              $("masterResult").textContent="Room key updated by master. Use the new key to enter.";
-              $("loginError").textContent="Room key changed. Updated automatically.";
-            }
-          }catch{}
-        });
+      connected=true;
+      const t=storeTopic(),f=fileTopic(),lt=liveTopic();
+      c.subscribe([t+"#",f+"#",lt],{qos:0},async err=>{
+        if(err){status("Could not join room. Retrying…","bad");return}
+        try{
+        await waitFor(()=>loadedVersion>0,seed?1200:5000);
+        if(!loadedVersion){ // retry subscription once before treating the room as brand new
+          c.subscribe([t+"#",f+"#",lt],{qos:0},()=>{});
+          await waitFor(()=>loadedVersion>0,4500);
+        }
+        let needInitSave=false;
+        if(!foundState){ // first person in this room: create the shared store
+          shared=blankState();
+          shared.profiles[slug(me)]={name:me,passHash:expectedHash,avatar:"./ball-dragon.png",about:"Hey! I'm on Infinity Chatting.",updatedAt:nowIso()};
+          messageStore=[];contacts=new Set();groups=[];unread={};
+          migrateLegacy(expectedHash);
+          syncLocals();
+          dirty=true;needInitSave=true;
+        }
+        const prof=profileOf(me);
+        if(expectedHash&&prof&&prof.passHash&&prof.passHash!==expectedHash){
+          // Password was changed on another device — require the current password
+          try{c.end(true)}catch{}
+          client=null;connected=false;me="";
+          $("loginError").textContent="This name's password changed on another device. Enter the current password, or reset it with the master code.";
+          loginView();return;
+        }
+        if(!prof||!prof.passHash){
+          saveProfile(me,{passHash:expectedHash||await passHash(me,sessionHash||"")});
+          dirty=true;needInitSave=true;
+        }
+        applyState();
+        if(needInitSave||dirty)await persistState();
+        setSession({me,room,hash:prof?prof.passHash:expectedHash});
+        appView();
+        sayHello();
+        status("Online · Room: "+room+" · Synced ✓","ok");
+        }catch(e){status("Sync error: "+(e.message||"retrying"),"bad")}
       });
     });
-    c.on("error",()=>{});
-    room=oldRoom;
-  }
-  function stopLoginListener(){if(loginClient){try{loginClient.end(true)}catch{}loginClient=null}}
-  async function connect(){
-    if(client){try{client.end(true)}catch{}client=null}
-    connected=false;
-    if(typeof mqtt==="undefined"){status("Could not load chat library. Check internet.","bad");return}
-    cryptoKey=await deriveKey(roomPassword(),room);
-    status("Connecting…","warn");
-    const c=mqtt.connect(BROKER,{clientId:CLIENT_PREFIX+Math.random().toString(36).slice(2,12),clean:true,keepalive:25,reconnectPeriod:3000,connectTimeout:15000,protocolVersion:4});
-    client=c;
-    c.on("connect",()=>{
-      connected=true;status("Online · Room: "+room,"ok");
-      c.subscribe(topic(),{qos:0},err=>{
-        if(err){status("Could not join room. Retrying…","bad");return}
-        sayHello();
-        for(const n of contacts)publish({type:"hello",name:me,to:n,at:Date.now()});
-        for(const g of groups)publish({type:"hello",name:me,group:g.id,at:Date.now()});
-        flushPending();
-      });
+    c.on("message",(t,payload)=>{
+      if(t.startsWith(fileTopic())){handleFileStoreMessage(t,payload);return}
+      if(t===liveTopic()){try{handlePacket(JSON.parse(payload.toString()))}catch{};return}
+      if(t.startsWith(storeTopic())){
+        handleStoreMessage(t,payload,buckets,c,cryptoKey,(obj,v,total)=>{
+          foundState=true;
+          loadedVersion=Math.max(loadedVersion,v);
+          shardCount=Math.max(shardCount,total);
+          const changed=mergeState(obj);
+          if(!dirty)shared.v=Math.max(shared.v,v);
+          applyState();
+          hydrateRetainedFiles();
+          if(changed)scheduleSave(); // re-publish union so a stale snapshot never regresses the room
+        },room);
+      }
     });
     c.on("reconnect",()=>{connected=false;status("Reconnecting…","warn")});
     c.on("offline",()=>{connected=false;status("Disconnected. Retrying…","warn")});
     c.on("error",()=>{status("Connection problem. Retrying…","warn")});
-    c.on("message",(t,payload)=>{if(t!==topic())return;try{handlePacket(JSON.parse(payload.toString()))}catch{}});
   }
-  function sayHello(){publish({type:"hello",name:me,at:Date.now()})}
+  let foundState=false;
+  function sayHello(){publishLive({type:"hello",name:me,at:Date.now(),v:shared.v})}
+  function migrateLegacy(expectedHash){
+    try{
+      const flag=getLS(MIGRATE_KEY+"_"+slug(me),false);
+      if(flag)return;
+      const oldMsgs=getLS("ic_v4_chats_"+slug(me),[]);
+      const oldGroups=getLS("ic_v4_groups_"+slug(me),[]);
+      const oldContacts=getLS("ic_v4_contacts_"+slug(me),[]);
+      const oldProf=getLS("ic_v4_profiles",{})[slug(me)];
+      if(Array.isArray(oldMsgs)&&oldMsgs.length)messageStore.push(...oldMsgs);
+      if(Array.isArray(oldGroups)&&oldGroups.length)groups.push(...oldGroups);
+      if(Array.isArray(oldContacts))contacts=new Set(oldContacts);
+      if(oldProf&&oldProf.about)shared.profiles[slug(me)].about=oldProf.about;
+      setLS(MIGRATE_KEY+"_"+slug(me),true);
+    }catch{}
+  }
+  function startLoginListener(){
+    stopLoginListener();
+    if(typeof mqtt==="undefined")return;
+    const r=trim($("roomCode").value),p=trim($("roomKey").value);
+    if(!r||!p)return;
+    const c=mqttConnect("login");loginClient=c;loginState=null;loginBuckets.clear();loginRoom=r;
+    c.on("connect",async()=>{
+      const key=await deriveKey(p,r);
+      if(loginClient!==c){c.end(true);return}
+      const t=storeTopic(r),lt=liveTopic(r);
+      c.on("message",async(topicName,payload)=>{
+        if(topicName===lt){
+          try{
+            const pk=JSON.parse(payload.toString());
+            if(pk.type!=="room-key-change")return;
+            const bytes=await decWith(key,pk.encOld);if(!bytes)return;
+            const info=JSON.parse(new TextDecoder().decode(bytes));
+            if(info&&info.newKey&&info.newKey!==roomPassword()){
+              $("roomKey").value=info.newKey;
+              $("masterResult").textContent="Room key updated by master. Use the new key to enter.";
+              $("loginError").textContent="Room key changed. Updated automatically.";
+              stopLoginListener();
+            }
+          }catch{}
+          return;
+        }
+        if(topicName.startsWith(t)){
+          handleStoreMessage(topicName,payload,loginBuckets,c,key,(obj)=>{
+            loginState=obj;
+            if(!isMasterOrStandard($("masterCode").value))$("masterResult").textContent="Synced room account data loaded. Enter your name and password.";
+          },r);
+        }
+      });
+      c.subscribe([t+"#",lt],{qos:0},()=>{});
+    });
+    c.on("error",()=>{});
+  }
+  function stopLoginListener(){if(loginClient){try{loginClient.end(true)}catch{}loginClient=null;loginBuckets.clear();loginState=null;loginRoom=""}}
 
-  // ---------- presence / contacts / groups ----------
-  function addPeer(name){
-    const n=trim(name);
-    if(!n||lower(n)===lower(me)||!isValidName(n))return;
-    peers.set(lower(n),{name:n,at:Date.now()});
-    contacts.add(n);saveContacts();renderChatList();
-  }
-  function isOnline(name){const p=peers.get(lower(name));return !!(p&&Date.now()-p.at<45000)}
-  function groupOf(id){return groups.find(g=>g.id===id)||null}
-  function isMember(g,name){return !!(g&&g.members.some(m=>lower(m)===lower(name||me)))}
+  // ---------- chat list & rendering ----------
   function allChats(){
     const out=new Map();
     function add(key,label,avatar,kind,extra){if(!out.has(key))out.set(key,Object.assign({key,label,avatar,kind},extra||{}))}
@@ -195,7 +407,7 @@
       if(m.deletedFor&&m.deletedFor.includes(lower(me)))return false;
       const mk=m.group?"grp:"+m.group:(lower(m.sender)===lower(AI_NAME)||lower(m.recipient)===lower(AI_NAME)?AI_KEY:"dm:"+lower(lower(m.sender)===lower(me)?m.recipient:m.sender));
       return mk===key;
-    }).sort((a,b)=>String(a.created_at).localeCompare(String(b.created_at))||String(a.id).localeCompare(String(b.id)));
+    }).sort((a,b)=>String(a.created_at||"").localeCompare(String(b.created_at||""))||String(a.id).localeCompare(String(b.id)));
   }
   function lastOf(key){const a=messagesOf(key);return a.length?a[a.length-1]:null}
   function previewOf(m){
@@ -208,12 +420,9 @@
     const root=$("chatList");if(!root||!me)return;
     const q=trim($("search").value).toLowerCase();
     const list=allChats().filter(c=>!q||c.label.toLowerCase().includes(q)||previewOf(lastOf(c.key)).toLowerCase().includes(q))
-      .sort((a,b)=>{
-        const ta=new Date((lastOf(a.key)||{}).created_at||0).getTime(),tb=new Date((lastOf(b.key)||{}).created_at||0).getTime();
-        return tb-ta||a.label.localeCompare(b.label);
-      });
+      .sort((a,b)=>new Date((lastOf(b.key)||{}).created_at||0)-new Date((lastOf(a.key)||{}).created_at||0)||a.label.localeCompare(b.label));
     root.innerHTML="";
-    if(!list.length){const p=document.createElement("div");p.className="no-people";p.style.padding="18px";p.style.color="var(--muted)";p.style.fontSize="12px";p.textContent="No chats yet. Tap ＋ Chat, ＋ Group, or ✨ AI.";root.append(p);return}
+    if(!list.length){const p=document.createElement("div");p.className="no-people";p.style.cssText="padding:18px;color:var(--muted);font-size:12px";p.textContent="No chats yet. Tap ＋ Chat, ＋ Group, or ✨ AI.";root.append(p);return}
     for(const c of list){
       const last=lastOf(c.key),un=unread[c.key]||0;
       const row=document.createElement("div");
@@ -225,28 +434,22 @@
       root.append(row);
     }
   }
-
   function openChat(key){
     selected=key;
     const c=allChats().find(x=>x.key===key);
     chatKind=c?c.kind:"dm";
-    if(chatKind==="dm"&&c.peer){contacts.add(c.peer);saveContacts()}
-    unread[key]=0;saveUnread();
+    if(chatKind==="dm"&&c.peer){contacts.add(c.peer);shared.contacts[slug(me)]=[...contacts]}
+    unread[key]=0;markDirty();
     $("empty").classList.add("hidden");$("thread").classList.remove("hidden");
     $("personName").textContent=c?c.label:"Chat";
     $("personAvatar").src=c?c.avatar:"./ball-dragon.png";
     $("groupInfoBtn").classList.toggle("hidden",chatKind!=="group");
     const peer=c&&c.peer;
-    const online=chatKind==="ai"?"Always online · automatic replies":
+    $("personStatus").textContent=chatKind==="ai"?"Always online · automatic replies":
       chatKind==="group"?((c.group&&c.group.members.length)+" members · "+(c.group&&c.group.members.filter(isOnline).length)+" online"):
-      isOnline(peer)?"Online":"Offline · messages will be delivered when they return";
-    $("personStatus").textContent=online;
+      isOnline(peer)?"Online":"Offline · messages are saved to the room and appear when they return";
     renderMessages();renderChatList();
-    if(chatKind==="dm"&&peer)publish({type:"hello",name:me,to:peer,at:Date.now()});
-    if(chatKind==="group"&&c.group){
-      for(const m of c.group.members)if(lower(m)!==lower(me))publish({type:"hello",name:me,to:m,group:c.group.id,at:Date.now()});
-      flushPending();
-    }
+    if(chatKind==="dm"&&peer)publishLive({type:"hello",name:me,to:peer,at:Date.now()});
   }
   function renderMessages(){
     const box=$("messages");if(!box||!selected)return;
@@ -285,7 +488,7 @@
         '<div class="file-msg"></div><div class="file-actions"></div></div>';
       b.append(box);
       if(tr)bindTransferUI(tr,box);
-      else box.querySelector(".file-msg").textContent="File message — resend to download";
+      else box.querySelector(".file-msg").textContent="File saved on relay — tap Download";
     }else{
       const body=document.createElement("div");body.className="body";body.textContent=m.body||"";b.append(body);
     }
@@ -295,72 +498,49 @@
     b.append(small);
     return b;
   }
-  function storeMessage(m){
-    if(!m||!m.id)return false;
-    if(messageStore.some(x=>x.id===m.id))return false;
-    messageStore.push(m);
-    if(messageStore.length>4000)messageStore=messageStore.slice(-4000);
-    saveMessages();
-    const k=messageKey(m);
-    if(k&&k!==selected&&lower(m.sender)!==lower(me)){unread[k]=(unread[k]||0)+1;saveUnread()}
-    renderChatList();
-    if(k&&k===selected)renderMessages();
-    return true;
-  }
   function messageKey(m){
     if(m.group)return "grp:"+m.group;
     if(lower(m.sender)===lower(AI_NAME)||lower(m.recipient)===lower(AI_NAME))return AI_KEY;
     const other=lower(m.sender)===lower(me)?m.recipient:m.sender;
     return other?"dm:"+lower(other):null;
   }
+  function storeMessage(m,fromLive){
+    if(!m||!m.id)return false;
+    const idx=messageStore.findIndex(x=>x.id===m.id);
+    if(idx>=0){
+      const cur=messageStore[idx];
+      if(m.status==="delivered"&&cur.status!=="delivered"){cur.status="delivered";if(!fromLive)markDirty();updateBubble(m.id)}
+      return false;
+    }
+    messageStore.push(m);
+    if(messageStore.length>4000)messageStore.splice(0,messageStore.length-4000);
+    const k=messageKey(m);
+    if(k&&k!==selected&&lower(m.sender)!==lower(me)){unread[k]=(unread[k]||0)+1}
+    if(!fromLive)markDirty();
+    renderChatList();
+    if(k&&k===selected)renderMessages();
+    return true;
+  }
   function updateBubble(id){
     const safeId=String(id).replace(/["\\]/g,"\\$&");
     const old=document.querySelector('[data-message-id="'+safeId+'"]');
     if(!old){renderMessages();return}
     const m=messageStore.find(x=>x.id===id);
-    if(!m)return;
-    old.replaceWith(bubbleEl(m));
+    if(m)old.replaceWith(bubbleEl(m));
   }
 
-  // ---------- sending & offline queue ----------
-  function targetOnline(recipient,group){
-    if(group){const g=groupOf(group);return !!(g&&g.members.some(n=>lower(n)!==lower(me)&&isOnline(n)))}
-    return isOnline(recipient);
-  }
-  function queuePacket(obj,key,file,trId){
-    const record={obj,key,file,trId};
-    if(!pending.some(x=>x.obj&&x.obj.id===obj.id&&x.obj.type===obj.type))pending.push(record);
-    if(pending.length>200)pending.splice(0,50);
-    savePending();
-  }
-  function flushPending(){
-    if(!connected)return;
-    const rest=[];
-    for(const item of pending){
-      if(!targetOnline(item.key.recipient,item.key.group)){rest.push(item);continue}
-      if(item.obj.type==="chat")publish(item.obj);
-      else if(item.obj.type==="file-start"){
-        publish(item.obj);
-        if(item.file&&item.trId)sendChunks(item.file,item.trId).catch(()=>{});
-      }else publish(item.obj);
-    }
-    pending=rest;savePending();
-  }
+  // ---------- sending ----------
   async function sendText(body,quoted){
     const text=String(body||"").trim();if(!text||!selected)return;
     const recipient=chatKind==="dm"?(allChats().find(c=>c.key===selected)||{}).peer:null;
     const group=chatKind==="group"?selected.slice(4):null;
     const msg={id:uid("m_"),type:"text",sender:me,recipient:chatKind==="ai"?AI_NAME:recipient,group:group||undefined,
       room,body:text,quoted:quoted?{sender:quoted.sender,body:String(quoted.body||"").slice(0,200)}:undefined,
-      created_at:nowIso(),status:targetOnline(recipient,group)?"sent":"pending"};
+      created_at:nowIso(),updatedAt:nowIso(),status:"sent"};
     storeMessage(msg);
-    if(selected===messageKey(msg))updateBubble(msg.id);
     if(chatKind==="ai"){aiRespond(msg);return}
     const enc=await encText(JSON.stringify({body:msg.body,quoted:msg.quoted}));
-    const pkt={type:"chat",id:msg.id,sender:me,recipient:msg.recipient,group:msg.group,room,enc,created_at:msg.created_at};
-    const key={recipient:msg.recipient,group:msg.group};
-    if(!publish(pkt)){status("Not connected. Message saved locally; will send when online.","warn");queuePacket(pkt,key)}
-    else if(!targetOnline(recipient,group))queuePacket(pkt,key);
+    publishLive({type:"chat",id:msg.id,sender:me,recipient:msg.recipient,group:msg.group,room,enc,created_at:msg.created_at});
   }
   async function sendFile(file){
     if(!selected||chatKind==="ai")return;
@@ -372,29 +552,30 @@
     const tr={id,direction:"out",name:file.name,size:file.size,mime:file.type||"application/octet-stream",
       chunkSize:CHUNK_SIZE,totalChunks,received:0,status:"sending",cancelled:false,file,recipient,group};
     transfers.set(id,tr);
+    if(file.size<=RETAIN_FILE_LIMIT)retainedFiles.set(id,{meta:{id,name:file.name,size:file.size,mime:tr.mime,sender:me,recipient,group:group||undefined,created_at:nowIso(),totalChunks},parts:new Map()});
     const msg={id:"file_"+id,type:"file",transferId:id,sender:me,recipient,group:group||undefined,room,
-      filename:file.name,size:file.size,mime:tr.mime,created_at:nowIso(),status:targetOnline(recipient,group)?"sent":"pending"};
+      filename:file.name,size:file.size,mime:tr.mime,created_at:nowIso(),updatedAt:nowIso(),status:"sent"};
     storeMessage(msg);updateBubble(msg.id);
     const encMeta=await encText(JSON.stringify({name:file.name,size:file.size,mime:tr.mime,chunkSize:CHUNK_SIZE}));
-    const pkt={type:"file-start",id,sender:me,recipient,group:group||undefined,room,encMeta,created_at:msg.created_at};
-    const key={recipient,group};
-    const ok=publish(pkt);
-    if(!ok){tr.status="waiting";status("Not connected. File queued; will send when online.","warn");queuePacket(pkt,key,file,id);updateBubble(msg.id);return}
-    if(!targetOnline(recipient,group)){tr.status="waiting";queuePacket(pkt,key,file,id)}
+    publishLive({type:"file-start",id,sender:me,recipient,group:group||undefined,room,encMeta,created_at:msg.created_at});
     await sendChunks(file,id);
   }
   async function sendChunks(file,trId){
     const tr=transfers.get(trId);if(!tr||tr.sending)return;
     tr.sending=true;
     try{
-      const enc=cryptoKey;
+      const retain=file.size<=RETAIN_FILE_LIMIT&&tr.direction==="out";
+      if(retain)await publishRetainedFileMeta(tr);
       for(let seq=0;seq<tr.totalChunks;seq++){
         if(tr.cancelled||!me){tr.status="cancelled";updateTransferProgress(tr);return}
-        if(!(await waitConnected(300000))){tr.status="waiting";updateTransferProgress(tr);return}
-        if(!targetOnline(tr.recipient,tr.group)){tr.status="waiting";updateTransferProgress(tr);return}
+        if(!(await waitFor(()=>connected,300000))){tr.status="waiting";updateTransferProgress(tr);return}
         const bytes=new Uint8Array(await file.slice(seq*CHUNK_SIZE,Math.min((seq+1)*CHUNK_SIZE,file.size)).arrayBuffer());
-        const e=await encWith(enc,bytes);
-        publish({type:"file-chunk",id:trId,seq,enc:e});
+        const e=await encWith(cryptoKey,bytes);
+        publishLive({type:"file-chunk",id:trId,seq,enc:e});
+        if(retain){
+          await publishQos({id:trId,seq,enc:e},fileTopic()+trId+"/"+seq,1,true);
+          const rf=retainedFiles.get(trId);if(rf)rf.parts.set(seq,e);
+        }
         tr.received=seq+1;
         if(seq%4===0){updateTransferProgress(tr);await new Promise(r=>setTimeout(r,10))}
       }
@@ -402,23 +583,65 @@
       const msg=messageStore.find(m=>m.transferId===trId);if(msg&&selected===messageKey(msg))updateBubble(msg.id);
     }finally{tr.sending=false}
   }
-  function waitConnected(ms){return new Promise(res=>{if(connected)return res(true);const t=Date.now(),i=setInterval(()=>{if(connected){clearInterval(i);res(true)}else if(Date.now()-t>ms){clearInterval(i);res(false)}},500)})}
+  async function publishRetainedFileMeta(tr){
+    const meta={id:tr.id,name:tr.name,size:tr.size,mime:tr.mime,sender:me,recipient:tr.recipient,group:tr.group||undefined,created_at:nowIso(),totalChunks:tr.totalChunks};
+    await publishQos(meta,fileTopic()+tr.id+"/meta",1,true);
+    const rf=retainedFiles.get(tr.id);if(rf)rf.meta=meta;
+    // keep public relay tidy: at most 6 retained small files per room
+    const olds=[...retainedFiles.entries()].filter(([id])=>id!==tr.id).sort((a,b)=>String((a[1].meta||{}).created_at).localeCompare(String((b[1].meta||{}).created_at)));
+    while(retainedFiles.size>6&&olds.length){
+      const [oldId,old]=olds.shift();
+      if(old.meta&&Array.isArray(old.meta.totalChunks))for(let i=0;i<=old.meta.totalChunks;i++)await publishRaw("",fileTopic()+oldId+"/"+(i===old.meta.totalChunks?"meta":i),1,true);
+      retainedFiles.delete(oldId);
+    }
+  }
+  function handleFileStoreMessage(t,payload){
+    const s=t.slice(fileTopic().length);
+    if(!payload||!payload.length)return;
+    let pk;try{pk=JSON.parse(payload.toString())}catch{return}
+    const parts=s.split("/"),id=parts[0];
+    if(parts[1]==="meta"){
+      const rf=retainedFiles.get(id)||{meta:null,parts:new Map()};rf.meta=pk;retainedFiles.set(id,rf);return;
+    }
+    const seq=Number(parts[1]);if(!Number.isInteger(seq)||!pk.enc)return;
+    const rf=retainedFiles.get(id)||{meta:null,parts:new Map()};rf.parts.set(seq,pk.enc);retainedFiles.set(id,rf);
+    // if a live transfer is waiting for this chunk, feed it
+    const tr=transfers.get(id);
+    if(tr&&tr.direction==="in"&&tr.status==="receiving"&&!tr.parts.has(seq)&&!(tr.writer&&tr.queue.has(seq))){
+      decWith(cryptoKey,pk.enc).then(bytes=>{
+        if(!bytes)return;
+        if(tr.writer){if(tr.queue.has(seq))return;tr.queue.set(seq,bytes);flushOrderedChunks(tr)}
+        else if(!tr.parts.has(seq)){tr.parts.set(seq,bytes);tr.received++;updateTransferProgress(tr);if(tr.received>=tr.totalChunks)finishIncoming(tr)}
+      }).catch(()=>{});
+    }
+  }
+  function hydrateRetainedFiles(){
+    for(const m of messageStore){
+      if(m.type!=="file"||!m.transferId||transfers.has(m.transferId))continue;
+      const rf=retainedFiles.get(m.transferId);
+      if(!rf||!rf.meta||rf.parts.size<rf.meta.totalChunks)continue;
+      const tr={id:m.transferId,direction:"in",name:m.filename||rf.meta.name,size:m.size||rf.meta.size,mime:m.mime||rf.meta.mime,
+        chunkSize:CHUNK_SIZE,totalChunks:rf.meta.totalChunks,parts:new Map(),queue:new Map(),nextSeq:0,received:0,
+        writer:null,status:"receiving",sender:m.sender,recipient:me,group:m.group,room};
+      for(const [seq,enc] of rf.parts)decWith(cryptoKey,enc).then(bytes=>{if(bytes&&!tr.parts.has(seq)){tr.parts.set(seq,bytes);tr.received++;updateTransferProgress(tr);if(tr.received>=tr.totalChunks)finishIncoming(tr)}}).catch(()=>{});
+      transfers.set(tr.id,tr);
+      if(selected===messageKey(m))renderMessages();
+    }
+  }
 
   // ---------- delete / forward / reply ----------
   function deleteForMe(m){
     const msg=messageStore.find(x=>x.id===m.id);if(!msg)return;
     msg.deletedFor=msg.deletedFor||[];
-    if(!msg.deletedFor.includes(lower(me)))msg.deletedFor.push(lower(me));
-    saveMessages();renderMessages();renderChatList();
+    if(!msg.deletedFor.includes(lower(me))){msg.deletedFor.push(lower(me));msg.updatedAt=nowIso();markDirty()}
+    renderMessages();renderChatList();
   }
   function deleteForEveryone(m){
     const msg=messageStore.find(x=>x.id===m.id);if(!msg)return;
-    msg.deleted="everyone";msg.body="";msg.quoted=null;delete msg.transferId;
-    saveMessages();updateBubble(msg.id);renderChatList();
-    const pkt={type:"delete",id:uid("d_"),targetId:m.id,sender:me,recipient:msg.recipient,group:msg.group,room};
-    if(!publish(pkt))queuePacket(pkt,{recipient:msg.recipient,group:msg.group});
+    msg.deleted="everyone";msg.body="";msg.quoted=null;delete msg.transferId;msg.updatedAt=nowIso();
+    markDirty();updateBubble(msg.id);renderChatList();
+    publishLive({type:"delete",id:uid("d_"),targetId:m.id,sender:me,recipient:msg.recipient,group:msg.group,room});
   }
-  let replyTo=null;
   function startReply(m){replyTo={sender:m.sender,body:m.type==="file"?"📎 "+m.filename:m.body};$("messageInput").placeholder="Replying to "+m.sender+"…";$("messageInput").focus()}
   function openForward(m){
     const targets=allChats().filter(c=>c.key!==selected&&c.kind!=="ai");
@@ -431,18 +654,31 @@
         row.addEventListener("click",()=>{
           closeModal();
           if(m.type==="file"){
-            const tr=transfers.get(m.transferId);
-            if(tr&&tr.file&&tr.file.size<=MEMORY_FILE_LIMIT){openChat(t.key);sendFile(tr.file)}
-            else alert("This file is no longer in memory to forward. Ask the sender to resend it.");
-          }else{
-            openChat(t.key);
-            sendText(m.body,null).catch(()=>{});
-          }
+            (async()=>{
+              const tr=transfers.get(m.transferId),rf=retainedFiles.get(m.transferId);
+              let source=tr&&tr.file?tr.file:(tr&&tr.blob?tr.blob:null);
+              if(!source&&rf&&rf.meta&&rf.meta.size<=RETAIN_FILE_LIMIT)source=await blobFromRetained(rf);
+              if(source){openChat(t.key);await sendFile(source)}
+              else alert("This file is not available to forward on this device. Ask the sender to resend it.");
+            })().catch(()=>alert("Could not forward this file."));
+          }else{openChat(t.key);sendText(m.body,null).catch(()=>{})}
         });
         box.append(row);
       }
       return box;
     });
+  }
+  async function blobFromRetained(rf){
+    if(!rf||!rf.meta)return null;
+    const parts=[];
+    for(let i=0;i<rf.meta.totalChunks;i++){
+      const enc=rf.parts.get(i);if(!enc)return null;
+      const bytes=await decWith(cryptoKey,enc);if(!bytes)return null;
+      parts.push(bytes);
+    }
+    const blob=new Blob(parts,{type:rf.meta.mime||"application/octet-stream"});
+    blob.name=rf.meta.name;
+    return blob;
   }
 
   // ---------- file transfer UI ----------
@@ -455,11 +691,12 @@
     const pct=tr.totalChunks?Math.min(100,Math.round((tr.received/tr.totalChunks)*100)):0;
     if(tr.direction==="out"){
       tr.ui.bar.style.width=pct+"%";
-      tr.ui.msg.textContent=tr.status==="done"?"Sent ✓":tr.status==="waiting"?"Waiting for recipient to come online":tr.status==="cancelled"?"Cancelled":"Sending "+pct+"%";
+      tr.ui.msg.textContent=tr.status==="done"?"Sent ✓":tr.status==="waiting"?"Waiting for connection":tr.status==="cancelled"?"Cancelled":"Sending "+pct+"%";
       if(tr.status==="done"||tr.status==="cancelled")tr.ui.actions.innerHTML="";
       return;
     }
-    if(tr.status==="complete"){
+    const rf=retainedFiles.get(tr.id);
+    if(tr.status==="complete"||(rf&&rf.meta&&rf.parts.size>=rf.meta.totalChunks)){
       tr.ui.bar.style.width="100%";
       tr.ui.msg.textContent=tr.writer?"Saved to disk ✓":"Ready to download ✓";
       tr.ui.actions.innerHTML="";
@@ -481,7 +718,7 @@
       for(const [seq,bytes] of tr.parts.entries())tr.queue.set(seq,bytes);
       tr.parts.clear();
       await flushOrderedChunks(tr);updateTransferProgress(tr);
-      if(tr.received>=tr.totalChunks)await finishIncoming(tr);
+      if(tr.received>=tr.totalChunks||(retainedFiles.get(tr.id)&&retainedFiles.get(tr.id).parts.size>=tr.totalChunks))await finishIncoming(tr);
     }catch(e){if(e&&e.name==="AbortError")return;if(tr.ui)tr.ui.msg.textContent="Could not save to disk. Buffering in memory."}
   }
   async function flushOrderedChunks(tr){
@@ -496,7 +733,12 @@
     try{
       if(tr.writer){if(tr.flushing)await tr.flushing;await flushOrderedChunks(tr);await tr.writer.close()}
       else{
-        const parts=[];for(let i=0;i<tr.totalChunks;i++){const p=tr.parts.get(i);if(p)parts.push(p)}
+        const rf=retainedFiles.get(tr.id),parts=[];
+        for(let i=0;i<tr.totalChunks;i++){
+          let p=tr.parts.get(i);
+          if(!p&&rf&&rf.parts.has(i)){const raw=await decWith(cryptoKey,rf.parts.get(i));if(raw)p=raw}
+          if(p)parts.push(p);
+        }
         tr.blob=new Blob(parts,{type:tr.mime});tr.parts.clear();
       }
     }catch{return}
@@ -509,71 +751,49 @@
     a.href=u;a.download=tr.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000);
   }
 
-  // ---------- incoming packets ----------
+  // ---------- live packets ----------
   async function handlePacket(pk){
     if(!pk||typeof pk!=="object")return;
     if(pk.type==="room-key-change"){
       const raw=await decText(pk.encOld);if(!raw)return;
       try{
         const info=JSON.parse(raw);
-        if(info&&info.newKey){setRoomPassword(info.newKey);status("Room key updated by master.","ok");$("appMasterResult").textContent="Room key updated by master."}
+        if(info&&info.newKey){
+          cryptoKey=await deriveKey(info.newKey,room);
+          try{localStorage.setItem(ROOM_PASS_KEY,info.newKey)}catch{}
+          $("appMasterResult").textContent="Room key updated by master: "+info.newKey;
+          status("Room key changed · re-syncing…","warn");
+          buckets.clear();loadedVersion=0;foundState=false;
+          startResync();
+        }
       }catch{}
+      return;
+    }
+    if(pk.type==="group"){
+      const g=pk.group;if(!g||!g.id||!Array.isArray(g.members))return;
+      const idx=groups.findIndex(x=>x.id===g.id);
+      if(idx<0){groups.push(g);applyState()}
+      else if(String(g.updatedAt||"")>String(groups[idx].updatedAt||"")){groups[idx]=g;applyState()}
       return;
     }
     if(pk.type==="hello"){
       const n=trim(pk.name);if(!isValidName(n)||lower(n)===lower(me))return;
-      const seen=!peers.has(lower(n));
-      addPeer(n);
-      if(seen||(pk.to&&lower(pk.to)===lower(me))){
-        sayHello();publishGroupsFor(n);publishHistoryFor(n);flushPending();
-      }
-      return;
+      peers.set(lower(n),{name:n,at:Date.now()});
+      if(!contacts.has(n))contacts.add(n);
+      renderChatList();
+      if(pk.v&&pk.v>shared.v){buckets.clear();loadedVersion=0;foundState=false}
+      sayHello();return;
     }
     if(pk.type==="delivered"){
       const msg=messageStore.find(m=>m.id===pk.id);
-      if(msg&&msg.status!=="delivered"){msg.status="delivered";saveMessages();updateBubble(msg.id)}
-      pending=pending.filter(x=>x.obj.id!==pk.id);
+      if(msg&&msg.status!=="delivered"){msg.status="delivered";markDirty();updateBubble(msg.id)}
       return;
     }
     if(pk.type==="delete"){
       const msg=messageStore.find(m=>m.id===pk.targetId);
       if(!msg||lower(msg.sender)!==lower(pk.sender))return;
-      msg.deleted="everyone";msg.body="";msg.quoted=null;delete msg.transferId;
-      saveMessages();updateBubble(msg.id);renderChatList();
-      return;
-    }
-    if(pk.type==="group-create"||pk.type==="group-update"){
-      const raw=await decText(pk.enc);if(!raw)return;
-      let g;try{g=JSON.parse(raw)}catch{return}
-      if(!g||!g.id||!Array.isArray(g.members)||!isMember(g,me))return;
-      const idx=groups.findIndex(x=>x.id===g.id);
-      if(idx<0)groups.push(g);else groups[idx]=g;
-      saveGroups();renderChatList();
-      if(selected==="grp:"+g.id)openChat(selected);
-      return;
-    }
-    if(pk.type==="history"){
-      const from=trim(pk.name),to=trim(pk.to);
-      if(lower(to)!==lower(me)||!isValidName(from))return;
-      const raw=await decText(pk.enc);if(!raw)return;
-      let list;try{list=JSON.parse(raw)}catch{return}
-      addPeer(from);
-      let changed=false;
-      for(const m of (list||[])){
-        if(!m||!m.id||m.room!==room)continue;
-        if(!isForMe(m))continue;
-        if(storeMessage(Object.assign({},m,{status:m.status||"delivered"})))changed=true;
-      }
-      if(changed&&selected)renderMessages();
-      for(const m of (list||[]))if(m&&m.type==="file"&&m.transferId&&lower(m.sender)!==lower(me)){
-        if(!transfers.has(m.transferId)){
-          transfers.set(m.transferId,{id:m.transferId,direction:"in",name:m.filename,size:m.size,mime:m.mime,
-            chunkSize:CHUNK_SIZE,totalChunks:Math.ceil((m.size||0)/CHUNK_SIZE),parts:new Map(),queue:new Map(),nextSeq:0,
-            received:0,writer:null,status:"waiting",sender:m.sender,recipient:me,group:m.group,room});
-        }
-        publish({type:"file-request",id:m.transferId,from:me,to:m.sender});
-      }
-      flushPending();return;
+      msg.deleted="everyone";msg.body="";msg.quoted=null;delete msg.transferId;msg.updatedAt=nowIso();
+      updateBubble(msg.id);renderChatList();return;
     }
     if(pk.type==="chat"){
       const s=trim(pk.sender);if(!isValidName(s)||lower(s)===lower(me))return;
@@ -582,10 +802,10 @@
       const raw=await decText(pk.enc);if(!raw)return;
       let content;try{content=JSON.parse(raw)}catch{return}
       const msg={id:String(pk.id||uid("m_")),type:"text",sender:s,recipient:me,group:pk.group||undefined,room,
-        body:String(content.body||"").slice(0,4000),quoted:content.quoted,created_at:pk.created_at||nowIso(),status:"delivered"};
-      addPeer(s);
-      if(storeMessage(msg)){if(selected===messageKey(msg))renderMessages()}
-      publish({type:"delivered",id:msg.id,from:me,to:s});
+        body:String(content.body||"").slice(0,4000),quoted:content.quoted,created_at:pk.created_at||nowIso(),updatedAt:nowIso(),status:"delivered"};
+      peers.set(lower(s),{name:s,at:Date.now()});
+      storeMessage(msg,true);
+      publishLive({type:"delivered",id:msg.id,from:me,to:s});
       return;
     }
     if(pk.type==="file-start"){
@@ -602,8 +822,8 @@
         created_at:pk.created_at||nowIso()};
       transfers.set(id,tr);
       const msg={id:"file_"+id,type:"file",transferId:id,sender:s,recipient:me,group:pk.group||undefined,room,
-        filename:tr.name,size:tr.size,mime:tr.mime,created_at:tr.created_at,status:"delivered"};
-      addPeer(s);storeMessage(msg);
+        filename:tr.name,size:tr.size,mime:tr.mime,created_at:tr.created_at,updatedAt:nowIso(),status:"delivered"};
+      peers.set(lower(s),{name:s,at:Date.now()});storeMessage(msg,true);
       if(selected===messageKey(msg))renderMessages();
       if(tr.totalChunks===0)await finishIncoming(tr);
       return;
@@ -612,11 +832,8 @@
       const tr=transfers.get(String(pk.id||""));
       if(!tr||tr.direction!=="in"||tr.status!=="receiving")return;
       const seq=Number(pk.seq);if(!Number.isInteger(seq)||seq<0||seq>=tr.totalChunks)return;
-      const bytes=await decWith(cryptoKey,pk.enc);if(!bytes)return;
-      if(tr.writer){if(tr.queue.has(seq))return;tr.queue.set(seq,bytes);await flushOrderedChunks(tr)}
-      else if(!tr.parts.has(seq))tr.parts.set(seq,bytes);else return;
-      tr.received++;updateTransferProgress(tr);
-      if(tr.received>=tr.totalChunks)await finishIncoming(tr);
+      if(tr.writer){if(tr.queue.has(seq))return;const bytes=await decWith(cryptoKey,pk.enc);if(!bytes)return;tr.queue.set(seq,bytes);await flushOrderedChunks(tr)}
+      else if(!tr.parts.has(seq)){const bytes=await decWith(cryptoKey,pk.enc);if(!bytes)return;tr.parts.set(seq,bytes);tr.received++;updateTransferProgress(tr);if(tr.received>=tr.totalChunks)await finishIncoming(tr)}
       return;
     }
     if(pk.type==="file-request"){
@@ -627,36 +844,21 @@
       return;
     }
   }
-  function isForMe(m){
-    if(m.group)return isMember(groupOf(m.group),me);
-    return lower(m.recipient)===lower(me)||lower(m.sender)===lower(me);
-  }
-  async function publishHistoryFor(name){
-    const relevant=messageStore.filter(m=>m.room===room&&!m.deleted&&
-      (!m.group? (lower(m.sender)===lower(name)||lower(m.recipient)===lower(name)) : isMember(groupOf(m.group),name))
-    ).slice(-100);
-    if(!relevant.length)return;
-    const enc=await encText(JSON.stringify(relevant));
-    if(enc)publish({type:"history",name:me,to:name,room,enc});
-  }
-  async function publishGroupsFor(name){
-    const mine=groups.filter(g=>isMember(g,name));
-    for(const g of mine){
-      const enc=await awaitEnc(g);
-      if(enc)publish({type:"group-update",id:uid("p_"),enc});
-    }
+  function startResync(){
+    if(!client||!connected)return;
+    client.publish(liveTopic(),JSON.stringify({type:"hello",name:me,at:Date.now(),v:shared.v}),{qos:0});
   }
 
   // ---------- AI auto-chat ----------
   function aiRespond(msg){
     setTimeout(async()=>{
       const text=await getAiReply(msg.body);
-      const reply={id:uid("m_"),type:"text",sender:AI_NAME,recipient:me,room,body:text,created_at:nowIso(),status:"delivered"};
+      const reply={id:uid("m_"),type:"text",sender:AI_NAME,recipient:me,room,body:text,created_at:nowIso(),updatedAt:nowIso(),status:"delivered"};
       if(storeMessage(reply)&&selected===AI_KEY)renderMessages();
     },500);
   }
   async function getAiReply(text){
-    const provider=getLS("ic_v4_ai_provider",""),key=getLS("ic_v4_ai_key","");
+    const provider=getLS("ic_v5_ai_provider",""),key=getLS("ic_v5_ai_key","");
     if(provider&&key){
       try{
         const sys="You are Dragon AI inside Infinity Chatting. Be helpful, friendly and concise.";
@@ -666,7 +868,7 @@
           opt={method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({systemInstruction:{parts:[{text:sys}]},contents:[{parts:[{text}]}]})};
         }else{
           url="https://openrouter.ai/api/v1/chat/completions";
-          opt={method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+key},body:JSON.stringify({model:key.startsWith("sk-or-")?"openai/gpt-4o-mini":getLS("ic_v4_ai_model","openai/gpt-4o-mini"),messages:[{role:"system",content:sys},{role:"user",content:text}]})};
+          opt={method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+key},body:JSON.stringify({model:getLS("ic_v5_ai_model","openai/gpt-4o-mini"),messages:[{role:"system",content:sys},{role:"user",content:text}]})};
         }
         const r=await fetch(url,opt);const j=await r.json();
         const out=j.candidates?.[0]?.content?.parts?.[0]?.text||j.choices?.[0]?.message?.content;
@@ -684,17 +886,49 @@
     const eq=t.match(/^solve\s+(.+)$/i);
     if(eq){
       const m=eq[1].match(/^([+-]?\d*)x\s*([+-]\s*\d+)\s*=\s*([+-]?\d+)$/i);
-      if(m){const a=m[1]===""||m[1]==="+"?1:m[1]==="-"?-1:Number(m[1]);const b=Number(m[2].replace(/\s/g,""));const c=Number(m[3]);const x=(c-b)/a;return "For "+eq[1]+": x = "+x+" ✓";}
+      if(m){const a=m[1]===""||m[1]==="+"?1:m[1]==="-"?-1:Number(m[1]);const b=Number(m[2].replace(/\s/g,""));const c=Number(m[3]);return "For "+eq[1]+": x = "+((c-b)/a)+" ✓";}
     }
     if(/^[\d\s+\-*/().%^]+$/.test(t)&&/[+\-*/^]/.test(t)){
-      try{const safe=t.replace(/\^/g,"**");const v=Function('"use strict";return ('+safe+')')();if(typeof v==="number"&&isFinite(v))return t+" = "+v+" ✓"}catch{}
+      try{const v=Function('"use strict";return ('+t.replace(/\^/g,"**")+')')();if(typeof v==="number"&&isFinite(v))return t+" = "+v+" ✓"}catch{}
     }
     if(/thank/.test(L))return "You're welcome! 🐉 Tap ✨ AI any time to chat again.";
-    if(/bye|goodbye/.test(L))return "See you soon! Your Infinity Chatting history is saved under your name.";
+    if(/bye|goodbye/.test(L))return "See you soon! Your Infinity Chatting history is saved to the room under your name.";
     return "Got it: \""+t.slice(0,160)+"\" 🐉 I'm replying in offline auto-chat mode. Add an AI API key in Edit Profile → AI Auto-chat for full AI answers.";
   }
 
   // ---------- master / password ----------
+  async function writeSharedStateTo(mq,key,r,stateObj){
+    const raw=JSON.stringify(stateObj),chunks=[];
+    for(let i=0;i<raw.length;i+=SHARD_PLAIN)chunks.push(raw.slice(i,i+SHARD_PLAIN));
+    if(!chunks.length)chunks.push(raw);
+    const pub=(topic,payload)=>new Promise(res=>{
+      if(!mq||!mq.connected)return res(false);
+      let done=false;const finish=v=>{if(!done){done=true;clearTimeout(timer);res(v)}};
+      const timer=setTimeout(()=>finish(false),8000);
+      try{mq.publish(topic,payload,{qos:0,retain:true},err=>finish(!err))}catch{finish(false)}
+    });
+    for(let i=0;i<chunks.length;i++){
+      const enc=await encWith(key,new TextEncoder().encode(chunks[i]));
+      await pub(storeTopic(r)+i,JSON.stringify({i,total:chunks.length,v:stateObj.v,enc}));
+    }
+    for(let i=chunks.length;i<shardCount;i++)await pub(storeTopic(r)+i,"");
+    shardCount=chunks.length;
+  }
+  async function resetSharedPassword(name,newPass){
+    const r=trim($("roomCode").value),rk=trim($("roomKey").value);
+    if(!r||!rk)return "Type the Room code and Shared room key first so the room's saved accounts can be updated.";
+    if(newPass.length<4)return "Use at least 4 characters for the new password.";
+    if(!loginClient)startLoginListener();
+    for(let i=0;i<40&&!loginState;i++)await new Promise(r=>setTimeout(r,250));
+    if(!loginState)return "Could not load the room's account list. Check the room code and shared room key.";
+    const hash=await passHash(name,newPass);
+    const st=loginState;st.v=Math.max(st.v||0,Date.now())+1;
+    const k=slug(name);
+    st.profiles[k]=Object.assign({name,avatar:"./ball-dragon.png",about:"Hey! I'm on Infinity Chatting."},st.profiles[k]||{},{name,passHash:hash,updatedAt:nowIso()});
+    const key=await deriveKey(rk,r);
+    await writeSharedStateTo(loginClient,key,r,st);
+    return "";
+  }
   async function changeRoomKey(newKey,source){
     const clean=String(newKey||"").trim();
     if(clean.length<4||clean.length>64)return "Use 4-64 characters for the room key.";
@@ -703,11 +937,13 @@
     if(!typedRoom||!typedKey)return "Type the current room code and room key first.";
     const oldKey=cryptoKey||await deriveKey(typedKey,typedRoom);
     const notice=await encWith(oldKey,new TextEncoder().encode(JSON.stringify({newKey:clean})));
-    cryptoKey=await deriveKey(clean,typedRoom);
-    setLS("ic_v4_room_key",clean);
+    if(me&&client){await publishQos({type:"room-key-change",encOld:notice},liveTopic(),1)}
+    else if(loginClient){await new Promise(res=>loginClient.publish(liveTopic(typedRoom),JSON.stringify({type:"room-key-change",encOld:notice}),{qos:1},()=>res(true)))}
+    const newCrypto=await deriveKey(clean,typedRoom);
+    cryptoKey=newCrypto;
     try{localStorage.setItem(ROOM_PASS_KEY,clean)}catch{}
-    publishOn({type:"room-key-change",encOld:notice},me?client:loginClient,"infinitychat/v4/"+slug(typedRoom)+"/messages");
-    if(loginClient)loginClient.end(true);
+    if(me&&client){dirty=true;await persistState()}
+    stopLoginListener();
     const res="Room key changed to: "+clean+" . Tell friends who are offline.";
     if(source==="app")$("appMasterResult").textContent=res;else $("masterResult").textContent=res;
     return "";
@@ -715,12 +951,11 @@
 
   // ---------- modals ----------
   function openModal(title,build){
-    activeModal=build;
     $("modalTitle").textContent=title;
     const body=$("modalBody");body.innerHTML="";body.append(build());
     $("modal").classList.remove("hidden");
   }
-  function closeModal(){$("modal").classList.add("hidden");activeModal=null}
+  function closeModal(){$("modal").classList.add("hidden")}
   function modalInput(label,placeholder,type,value){
     const wrap=document.createElement("div");
     const l=document.createElement("label");l.textContent=label;l.style.cssText="display:block;font-size:12px;color:#b9d4f2;margin:10px 0 5px";
@@ -735,7 +970,7 @@
       b.addEventListener("click",()=>{
         const n=trim(f.input.value);
         if(!isValidName(n)){alert("Use 2-24 letters, numbers, spaces, . _ -");return}
-        contacts.add(n);saveContacts();closeModal();openChat("dm:"+lower(n));
+        contacts.add(n);markDirty();closeModal();openChat("dm:"+lower(n));
       });
       box.append(b);return box;
     });
@@ -755,28 +990,24 @@
       }
       box.append(list);
       const b=document.createElement("button");b.className="primary full";b.textContent="Create group";
-      b.addEventListener("click",async()=>{
+      b.addEventListener("click",()=>{
         const gn=trim(n.input.value);if(gn.length<2){alert("Enter a group name.");return}
         const members=[me,...[...checks.entries()].filter(([,c])=>c.checked).map(([k])=>k)];
-        const g={id:uid("g_"),name:gn,members,createdBy:me,created_at:nowIso(),avatar:"./ball-top.png"};
-        groups.push(g);saveGroups();
-        const enc=await awaitEnc(g);if(enc)publish({type:"group-create",id:uid("p_"),enc});
-        closeModal();openChat("grp:"+g.id);
+        const g={id:uid("g_"),name:gn,members,createdBy:me,created_at:nowIso(),updatedAt:nowIso(),avatar:"./ball-top.png"};
+        groups.push(g);publishGroupChange(g);closeModal();openChat("grp:"+g.id);
       });
       box.append(b);return box;
     });
   }
-  async function awaitEnc(obj){try{return await encText(JSON.stringify(obj))}catch{return null}}
   function openGroupInfo(){
     const g=groupOf(selected&&selected.slice(4));if(!g)return;
     openModal("Group info",()=>{
       const box=document.createElement("div");
       const n=modalInput("Group name",g.name,"text",g.name);box.append(n.wrap);
       const save=document.createElement("button");save.className="primary full";save.textContent="Rename group";
-      save.addEventListener("click",async()=>{
+      save.addEventListener("click",()=>{
         const nv=trim(n.input.value);if(nv.length<2)return;
-        g.name=nv;saveGroups();const enc=await awaitEnc(g);if(enc)publish({type:"group-update",enc});
-        closeModal();openChat(selected);
+        g.name=nv;publishGroupChange(g);closeModal();openChat(selected);
       });box.append(save);
       const lbl=document.createElement("div");lbl.className="note";lbl.style.marginTop="12px";lbl.textContent="Members:";box.append(lbl);
       const chips=document.createElement("div");chips.className="members-chips";
@@ -784,21 +1015,18 @@
         const c=document.createElement("span");c.className="chip";c.textContent=m+(m===me?" (you)":"");chips.append(c);
         if(lower(m)!==lower(me)&&lower(g.createdBy)===lower(me)){
           const x=document.createElement("button");x.className="mini ghost";x.textContent="×";x.title="Remove "+m;
-          x.addEventListener("click",async()=>{
-            g.members=g.members.filter(z=>lower(z)!==lower(m));saveGroups();
-            const enc=await awaitEnc(g);if(enc)publish({type:"group-update",enc});openGroupInfo();renderChatList();
-          });c.append(" ",x);
+          x.addEventListener("click",()=>{g.members=g.members.filter(z=>lower(z)!==lower(m));publishGroupChange(g);openGroupInfo();renderChatList()});
+          c.append(" ",x);
         }
       }
       box.append(chips);
       if(lower(g.createdBy)===lower(me)){
-        const add=modalInput("Add member by name","e.g. Sam");
-        box.append(add.wrap);
+        const add=modalInput("Add member by name","e.g. Sam");box.append(add.wrap);
         const ab=document.createElement("button");ab.className="neon-btn full";ab.textContent="Add to group";
-        ab.addEventListener("click",async()=>{
+        ab.addEventListener("click",()=>{
           const nm=trim(add.input.value);
           if(!isValidName(nm)){alert("Invalid name");return}
-          if(!g.members.some(x=>lower(x)===lower(nm))){g.members.push(nm);saveGroups();const enc=await awaitEnc(g);if(enc)publish({type:"group-update",enc})}
+          if(!g.members.some(x=>lower(x)===lower(nm))){g.members.push(nm);publishGroupChange(g)}
           openGroupInfo();
         });box.append(ab);
       }
@@ -810,15 +1038,15 @@
     openModal("Edit profile",()=>{
       const box=document.createElement("div");
       const about=modalInput("About / status","Your status message","text",p.about||"");box.append(about.wrap);
-      const lbl=document.createElement("div");lbl.className="note";lbl.textContent="Choose an avatar:";box.append(lbl);
+      const lbl=document.createElement("div");lbl.className="note";lbl.textContent="Choose an avatar (synced on all your devices):";box.append(lbl);
       const picks=document.createElement("div");picks.className="avatar-picks";
+      let chosenAvatar=p.avatar||"./ball-dragon.png";
       for(const a of AVATARS){
         const img=document.createElement("img");img.src="./"+a;img.alt=a;
-        if(p.avatar==="./"+a||p.avatar===a)img.classList.add("sel");
-        img.addEventListener("click",()=>{picks.querySelectorAll("img").forEach(x=>x.classList.remove("sel"));img.classList.add("sel");chosenAvatar="./"+a});
+        if(chosenAvatar==="./"+a||chosenAvatar===a)img.classList.add("sel");
+        img.addEventListener("click",()=>{picks.querySelectorAll("img,label").forEach(x=>x.classList.remove("sel"));img.classList.add("sel");chosenAvatar="./"+a});
         picks.append(img);
       }
-      let chosenAvatar=p.avatar||"./ball-dragon.png";
       const up=document.createElement("label");up.textContent="📷";up.title="Upload your photo";
       const fi=document.createElement("input");fi.type="file";fi.accept="image/*";fi.style.display="none";
       fi.addEventListener("change",()=>{const f=fi.files[0];if(f)compressImage(f).then(d=>{chosenAvatar=d;picks.querySelectorAll("img,label").forEach(x=>x.classList.remove("sel"));up.classList.add("sel")})});
@@ -831,19 +1059,20 @@
       });box.append(save);
       box.append(document.createElement("hr"));
       const pw=modalInput("Change this name's password","New password (4-64 chars)","password","");box.append(pw.wrap);
-      const mc=modalInput("Master code (required to change password)","Master code","password","");box.append(mc.wrap);
+      const mc=modalInput("Master code (required to change password)","Master code or 232722","password","");box.append(mc.wrap);
       const pb=document.createElement("button");pb.className="neon-btn full";pb.textContent="Update password";
-      pb.addEventListener("click",()=>{
-        if(!isMaster(mc.input.value)){alert("Incorrect master code.");return}
+      pb.addEventListener("click",async()=>{
+        if(!isMasterOrStandard(mc.input.value)){alert("Incorrect master code.");return}
         const np=trim(pw.input.value);if(np.length<4){alert("Use at least 4 characters.");return}
-        saveProfile(me,{password:np});pw.input.value="";mc.input.value="";alert("Password updated for "+me+".");
+        const h=await passHash(me,np);saveProfile(me,{passHash:h});sessionHash=h;setSession({me,room,hash:h});
+        pw.input.value="";mc.input.value="";alert("Password updated for "+me+" on the synced room.");
       });box.append(pb);
       box.append(document.createElement("hr"));
-      const aiProv=modalInput("AI auto-chat provider","gemini or openrouter","text",getLS("ic_v4_ai_provider",""));
-      const aiKey=modalInput("AI API key (optional — offline replies work without it)","API key","password",getLS("ic_v4_ai_key",""));
+      const aiProv=modalInput("AI auto-chat provider","gemini or openrouter","text",getLS("ic_v5_ai_provider",""));
+      const aiKey=modalInput("AI API key (optional — offline replies work without it)","API key","password",getLS("ic_v5_ai_key",""));
       box.append(aiProv.wrap,aiKey.wrap);
       const aiSave=document.createElement("button");aiSave.className="neon-btn full";aiSave.textContent="Save AI auto-chat settings";
-      aiSave.addEventListener("click",()=>{setLS("ic_v4_ai_provider",trim(aiProv.input.value));setLS("ic_v4_ai_key",trim(aiKey.input.value));closeModal()});
+      aiSave.addEventListener("click",()=>{setLS("ic_v5_ai_provider",trim(aiProv.input.value));setLS("ic_v5_ai_key",trim(aiKey.input.value));closeModal()});
       box.append(aiSave);
       return box;
     });
@@ -860,54 +1089,49 @@
   }
 
   // ---------- events ----------
-  $("loginForm").addEventListener("submit",(e)=>{
+  $("loginForm").addEventListener("submit",async(e)=>{
     e.preventDefault();$("loginError").textContent="";
-    const name=trim($("displayName").value),pass=$("myPassword").value,r=trim($("roomCode").value),rk=$("roomKey").value;
+    const name=trim($("displayName").value),pass=$("myPassword").value,r=trim($("roomCode").value),rk=trim($("roomKey").value);
     if(!isValidName(name)){$("loginError").textContent="Use 2-24 letters, numbers, spaces, dots, underscores or hyphens for your name.";return}
     if(!isValidRoom(r)){$("loginError").textContent="Room code must be 2-32 letters, numbers, spaces or . _ -";return}
     if(pass.length<4){$("loginError").textContent="Type a password of at least 4 characters for this name.";return}
-    if(lower(trim(pass))===lower(MASTER_CODE)){$("loginError").textContent="Master code goes in ⚙ Master code below, not in your password.";return}
+    if(isMaster(pass)){$("loginError").textContent="Master code goes in ⚙ Master code below, not in your password.";return}
     if(!rk){$("loginError").textContent="Type the shared room key (ask the room owner).";return}
-    const ps=loadProfiles(),k=slug(name),prof=ps[k];
-    if(prof&&prof.password&&prof.password!==pass){$("loginError").textContent="Incorrect password for "+name+". Use ⚙ Master code (or 232722) to reset it.";return}
-    if(!prof)saveProfile(name,{password:pass});
-    me=name;room=r;
-    setLS(ROOM_KEY,r);try{localStorage.setItem(ROOM_PASS_KEY,rk)}catch{}
-    messageStore=loadMessages();contacts=loadContacts();groups=loadGroups();unread=loadUnread();pending=loadPending();
-    peers.clear();transfers.clear();
-    setSession({me,room});
-    appView();connect().catch(err=>status(err.message||"Could not connect.","bad"));
+    const hash=await passHash(name,pass);
+    const seed=loginRoom===r?loginState:null;
+    stopLoginListener();
+    await enterApp(name,r,rk,hash,seed);
   });
   $("roomCode").addEventListener("input",()=>{if(!$("app").classList.contains("hidden"))return;clearTimeout(loginDebounce);loginDebounce=setTimeout(startLoginListener,500)});
   $("roomKey").addEventListener("input",()=>{if(!$("app").classList.contains("hidden"))return;clearTimeout(loginDebounce);loginDebounce=setTimeout(startLoginListener,500)});
 
   $("ownerToggle").addEventListener("click",()=>{$("ownerPanel").classList.toggle("hidden");$("ownerToggle").textContent=$("ownerPanel").classList.contains("hidden")?"⚙ Master code (reset password / room key)":"⚙ Hide master settings"});
   $("masterCode").addEventListener("input",()=>{
-    const ok=isMaster($("masterCode").value);ownerUnlocked=ok;
+    const ok=isMasterOrStandard($("masterCode").value);
     $("masterFields").classList.toggle("hidden",!ok);
     $("masterError").textContent=trim($("masterCode").value)&&!ok?"Incorrect master code.":"";
+    if(ok&&$("roomCode").value&&$("roomKey").value)startLoginListener();
   });
-  $("resetPassBtn").addEventListener("click",()=>{
+  $("resetPassBtn").addEventListener("click",async()=>{
     const nm=trim($("resetName").value),np=trim($("resetNewPassword").value);
-    const ps=loadProfiles(),k=slug(nm);
-    if(!nm||!ps[k]){$("masterResult").textContent="No saved profile found with that exact name on this device.";return}
-    if(np.length<4){$("masterResult").textContent="Type the new password for that name (4+ chars), then press Reset.";return}
-    ps[k].password=np;saveProfiles(ps);$("masterResult").textContent="Password reset for "+nm+".";
-    $("resetName").value="";$("resetNewPassword").value="";
+    if(!isValidName(nm)){$("masterResult").textContent="Enter a valid display name.";return}
+    const err=await resetSharedPassword(nm,np);
+    $("masterResult").textContent=err||"Password reset for "+nm+" in the shared room. They can now log in on any device with that password.";
+    if(!err){$("resetName").value="";$("resetNewPassword").value=""}
   });
   $("ownerKeyBtn").addEventListener("click",async()=>{
-    if(lower(trim($("masterCode").value))!==lower(MASTER_CODE)){$("masterResult").textContent="Only the master code can change the room key.";return}
+    if(!isMaster($("masterCode").value)){$("masterResult").textContent="Only the master code can change the room key.";return}
     const err=await changeRoomKey($("ownerNewKey").value,"login");
     if(err)$("masterResult").textContent=err;else $("ownerNewKey").value="";
   });
   $("ownerAppToggle").addEventListener("click",()=>$("ownerAppPanel").classList.toggle("hidden"));
   $("appMasterCode").addEventListener("input",()=>{
-    const ok=lower(trim($("appMasterCode").value))===lower(MASTER_CODE);appOwnerUnlocked=ok;
+    const ok=isMaster($("appMasterCode").value);
     $("appMasterFields").classList.toggle("hidden",!ok);
     $("appMasterError").textContent=trim($("appMasterCode").value)&&!ok?"Incorrect master code.":"";
   });
   $("appKeyBtn").addEventListener("click",async()=>{
-    if(lower(trim($("appMasterCode").value))!==lower(MASTER_CODE)){$("appMasterResult").textContent="Only the master code can change the room key.";return}
+    if(!isMaster($("appMasterCode").value)){$("appMasterResult").textContent="Only the master code can change the room key.";return}
     const err=await changeRoomKey($("appNewKey").value,"app");
     if(err)$("appMasterResult").textContent=err;else $("appNewKey").value="";
   });
@@ -921,7 +1145,9 @@
   $("groupInfoBtn").addEventListener("click",openGroupInfo);
   $("clearChatBtn").addEventListener("click",()=>{
     if(!selected||!confirm("Delete all messages in this chat on this device?"))return;
-    messageStore=messageStore.filter(m=>messageKey(m)!==selected);saveMessages();renderMessages();renderChatList();
+    const k=selected;
+    for(let i=messageStore.length-1;i>=0;i--){if(messageKey(messageStore[i])===k){messageStore[i].deletedFor=messageStore[i].deletedFor||[];if(!messageStore[i].deletedFor.includes(lower(me)))messageStore[i].deletedFor.push(lower(me));messageStore[i].updatedAt=nowIso()}}
+    markDirty();renderMessages();renderChatList();
   });
   $("modalClose").addEventListener("click",closeModal);
   $("modal").addEventListener("click",e=>{if(e.target===$("modal"))closeModal()});
@@ -942,8 +1168,8 @@
   });
   $("logout").addEventListener("click",()=>{
     try{if(client)client.end(true)}catch{}
-    client=null;connected=false;transfers.forEach(tr=>{tr.cancelled=true;if(tr.writer){try{tr.writer.abort()}catch{}}});transfers.clear();
-    me="";selected="";room="";messageStore=[];contacts=new Set();groups=[];unread={};peers.clear();pending=[];savePending();
+    client=null;connected=false;transfers.forEach(tr=>{tr.cancelled=true;if(tr.writer){try{tr.writer.abort()}catch{}}});transfers.clear();retainedFiles.clear();
+    me="";selected="";room="";shared=blankState();messageStore=[];contacts=new Set();groups=[];unread={};peers.clear();buckets.clear();foundState=false;loadedVersion=0;
     setSession(null);
     $("displayName").value="";$("myPassword").value="";$("roomCode").value="";$("roomKey").value="";
     $("messages").innerHTML="";$("messageInput").value="";$("search").value="";
@@ -955,7 +1181,8 @@
     if(!me||!connected)return;
     const now=Date.now();
     for(const [k,v] of peers.entries())if(now-v.at>45000)peers.delete(k);
-    sayHello();flushPending();
+    sayHello();
+    renderChatList();
   },15000);
 
   function loginView(){$("login").classList.remove("hidden");$("app").classList.add("hidden");startLoginListener()}
@@ -970,13 +1197,11 @@
   // ---------- boot ----------
   (function boot(){
     const s=getSession();
-    if(s&&s.me&&s.room&&isValidName(s.me)&&isValidRoom(s.room)&&profileOf(s.me)){
-      me=s.me;room=s.room;
-      messageStore=loadMessages();contacts=loadContacts();groups=loadGroups();unread=loadUnread();pending=loadPending();
-      appView();connect().catch(e=>status(e.message||"Could not connect.","bad"));
+    if(s&&s.me&&s.room&&s.hash&&isValidName(s.me)&&isValidRoom(s.room)){
+      sessionHash=s.hash;
+      enterApp(s.me,s.room,roomPassword()||"",s.hash).catch(e=>status(e.message||"Could not connect.","bad"));
     }else{
-      // Never prefill name, personal password, room code or room key — the user types them.
-      try{$("displayName").value="";$("myPassword").value="";$("roomCode").value="";$("roomKey").value=""}catch{}
+      $("displayName").value="";$("myPassword").value="";$("roomCode").value="";$("roomKey").value="";
       loginView();
     }
   })();

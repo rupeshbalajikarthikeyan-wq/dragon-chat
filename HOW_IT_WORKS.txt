@@ -5,7 +5,9 @@ Web-only, WhatsApp-style, across devices (no Node.js)
 Infinity Chatting is a blue/neon webpage with WhatsApp-style features: one password per
 name, groups, delete, reply, forward, profile editing, offline delivery, encrypted files
 and a separate AI auto-chat. You do NOT need Node.js or to install any software. It works
-on two different devices (phone, laptop, tablet) through the internet. Everything is
+on two different devices (phone, laptop, tablet) through the internet. If you log in
+with the SAME display name and password on another browser/device, your previous
+messages, profile, contacts and groups are restored automatically. Everything is
 encrypted in your browser before it is sent.
 
 2. FILES YOU NEED (keep all in the same folder)
@@ -31,7 +33,8 @@ Device 1 (you):
   1. Open the web link.
   2. Your display name: e.g. Alex
   3. Your own password for this name: e.g. alex123 (choose it the first time you use
-     the name; from then on that password belongs to Alex on this device).
+     the name; that password belongs to Alex in the shared room, so you can log in
+      with the SAME name and password on any other browser/device).
   4. Room code (same for everyone): e.g. dragon-room
   5. Shared room key (same for everyone, for encryption): e.g. 232722
   6. Click "Enter Infinity Chatting".
@@ -47,7 +50,8 @@ You can talk to each other even with different personal passwords, because the
 encryption key comes from the shared room key, not from the personal password.
 
 5. PASSWORDS AND THE MASTER CODE
-- Each name keeps its own password on the device where it was created.
+- Each name has its own password stored in the room's encrypted shared state, so the
+  same name + password works on every browser/device.
 - If you forget a name's password, click "⚙ Master code (reset password / room key)"
   on the login screen, enter the master code "rupeshbalaji 2400" (or the standard
   code "232722"), type that name and its new password, then press Reset.
@@ -69,23 +73,26 @@ encryption key comes from the shared room key, not from the personal password.
 - Hover a message (or tap it on a phone) to see its action buttons:
   * "↩ Reply": quote a message in your reply.
   * "➦ Forward": send the same message to another chat or group.
-  * "✕ Delete for me": hide it only on your device.
-  * "🚫 Delete for everyone": remove it on everyone's device (only for messages
+  * "✕ Delete for me": hide it on every device logged in as you.
+  * "🚫 Delete for everyone": remove it for everyone in the room (only for messages
     you sent).
-- The trash icon in the chat header clears this chat on your device only.
+- The trash icon in the chat header clears this chat on every device logged in as you.
 
 7. EDIT PROFILE
-- Tap your name/avatar row (or "Edit") in the sidebar.
+- Tap your name/avatar row (or "Edit") in the sidebar. Your About and avatar are
+  saved in the shared room and appear on all your devices.
 - Set your About/status, choose one of the built-in dragon avatars or upload a photo.
 - You can also set your AI auto-chat provider/API key here (optional).
 
 8. OFFLINE DELIVERY (send while offline, seen when they return)
-- If a friend is offline, the message shows a single tick and is saved in your
-  offline queue on this device. It is sent automatically when they come online.
-- When they reconnect, they also exchange encrypted history with online friends,
-  so messages and file messages sent while they were away appear in their chat.
-- Files sent while the recipient was offline are re-requested chunk by chunk when
-  they return. Keep the sender's tab open for this to work.
+- If a friend is offline, the message shows a single tick and is immediately saved
+  in the room's encrypted cloud state (retained on the public relay).
+- When they reconnect (or log in with their name on another device), the room's
+  state is downloaded automatically, so messages and groups sent while they were
+  away appear in their chat.
+- Files up to 512 KB are also saved on the relay and appear after a fresh login.
+  For larger files, the sender's tab must stay open so chunks can be re-sent when
+  the recipient returns.
 - Both people must use the same Room code and the same current Shared room key.
 
 9. SHARING FILES (UP TO 25 GB)
@@ -97,6 +104,8 @@ encryption key comes from the shared room key, not from the personal password.
     hard drive (recommended for large files).
   * Other browsers: the file is collected in memory (up to 200 MB) and then you click
     "Download". Files larger than 200 MB need a browser with "Save to disk" support.
+- Files up to 512 KB are also kept (encrypted) on the relay so they survive a
+  fresh login on another device.
 - IMPORTANT REALITY CHECK: selecting up to 25 GB is supported, but a free public
   relay is not built for 25 GB transfers. Expect very slow transfers, and the public
   broker may disconnect on huge files. Text and small/medium files (a few MB to tens
@@ -112,13 +121,17 @@ encryption key comes from the shared room key, not from the personal password.
 11. HOW IT CONNECTS (simple explanation)
 - The page loads mqtt.js from unpkg.com and connects to the free public MQTT broker
   wss://broker.hivemq.com:8884/mqtt.
-- Everyone in the same room subscribes to the same topic (based on the room code).
-- Text messages, history packets, group definitions and file chunks are encrypted
-  with AES-GCM using a key derived from the room code + shared room key (PBKDF2)
-  before being published; they are decrypted only in the browser.
+- Everyone in the same room subscribes to topics based on the room code.
+- Text messages, group definitions and file chunks are encrypted with AES-GCM using
+  a key derived from the room code + shared room key (PBKDF2) before being published;
+  they are decrypted only in the browser.
+- The room's full state (profiles, each name's password hash, contacts, groups,
+  messages, delete markers and unread counts) is encrypted and published as
+  RETAINED MQTT messages in 100 KB shards. The public broker keeps those shards,
+  so logging in with the same display name + password on any browser/device restores
+  the same history, profile, contacts and groups. Clearing browser site data on one
+  device does NOT delete the shared room state.
 - There is no custom chat server and no account. Internet is required.
-- History, contacts, groups, profiles, offline queue and unread counts are saved in
-  localStorage under your display name. Clearing site data deletes the local history.
 
 12. RULES / IMPORTANT NOTES
 - Display names: 2-24 letters, numbers, spaces, dots, underscores or hyphens. Two
@@ -133,8 +146,11 @@ encryption key comes from the shared room key, not from the personal password.
   or retry, or check the browser console (F12).
 - Friend cannot see your message -> check Room code and Shared room key match exactly,
   friend's display name is correct, and both show "Online".
+- Logged in with the same name on another device and history is missing -> make sure
+  the Room code, Shared room key and this name's password match exactly, and wait a
+  few seconds for the encrypted retained state to download.
 - Offline message did not arrive -> keep the sender's tab open until the friend returns,
-  then wait a few seconds for history exchange.
+  then wait a few seconds for the room state / chunks to sync.
 - File stuck at low % -> public broker limit or tab closed/backgrounded; try a smaller
   file, keep the tab active, or use Chrome/Edge "Save to disk".
 - Forgot a name's password -> use the master code or standard code 232722 in the
